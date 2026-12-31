@@ -1,0 +1,225 @@
+diff --git a/crates/p3r-host/src/gfx/draw/live.rs b/crates/p3r-host/src/gfx/draw/live.rs
+index 1121ef6..7d5916f 100644
+--- a/crates/p3r-host/src/gfx/draw/live.rs
++++ b/crates/p3r-host/src/gfx/draw/live.rs
+@@ -124,7 +124,7 @@ impl ubdefer::Api for Live {
+ pub fn on() -> bool {
+     // SAFETY: the device is up.
+     let v = unsafe { vka::v() };
+-    let on = super::runs_with(v.placed != 0, v.fd_alias != 0);
++    let on = super::runs_with(v.placed != 0, v.fd_alias != 0) || crate::gfx::mem::shadow::on();
+     if !on {
+         static SAID: AtomicBool = AtomicBool::new(false);
+         if !SAID.swap(true, Relaxed) {
+diff --git a/crates/p3r-host/src/gfx/mem/mod.rs b/crates/p3r-host/src/gfx/mem/mod.rs
+index 6917dbb..1b83ead 100644
+--- a/crates/p3r-host/src/gfx/mem/mod.rs
++++ b/crates/p3r-host/src/gfx/mem/mod.rs
+@@ -24,6 +24,7 @@ pub mod prot;
+ #[cfg(all(target_os = "android", not(test)))]
+ pub mod pools;
+ pub mod segs;
++pub mod shadow;
+ #[cfg(all(target_os = "android", not(test)))]
+ pub mod swap;
+ #[cfg(all(target_os = "android", not(test)))]
+diff --git a/crates/p3r-host/src/gfx/mem/placed.rs b/crates/p3r-host/src/gfx/mem/placed.rs
+index b75d135..42547b2 100644
+--- a/crates/p3r-host/src/gfx/mem/placed.rs
++++ b/crates/p3r-host/src/gfx/mem/placed.rs
+@@ -271,6 +271,31 @@ pub fn place(p: &mut Placing, r: Range) -> Placed {
+     }
+     s.buf = buf.0;
+     s.mem = mem.0;
++    if super::shadow::on() {
++        let mut to: *mut c_void = null_mut();
++        // SAFETY: the memory is this library's, host visible and not mapped.
++        let vr = unsafe { vka::vkMapMemory(d.dev, mem, 0, VK_WHOLE_SIZE, 0, &mut to) };
++        if vr != VK_SUCCESS || to.is_null() {
++            vred!("shadow memory {lo:#x}+{n:#x}: map {vr}");
++            // SAFETY: both are this library's and are not used again.
++            unsafe {
++                vka::vkDestroyBuffer(d.dev, buf, null());
++                vka::vkFreeMemory(d.dev, mem, null());
++            }
++            return Placed::Failed;
++        }
++        super::shadow::add(lo, hi, to.cast());
++        if d.bda != 0 {
++            let bai = VkBufferDeviceAddressInfo { buffer: buf, ..Default::default() };
++            // SAFETY: the buffer is bound to the memory.
++            s.bda = unsafe { vka::vkGetBufferDeviceAddress(d.dev, &bai) };
++        }
++        SEGS.insert(s);
++        p.placed_bytes = p.placed_bytes.wrapping_add(n);
++        // SAFETY: the bytes placed grew by `n`.
++        unsafe { vka_mem_grew(n) };
++        return Placed::Done(n);
++    }
+     // SAFETY: the range is guest memory and no segment covers it.
+     unsafe { nvn_dirty_hold(lo as *const c_void, n as usize) };
+     let mut pr = [Run { lo: 0, hi: 0, prot: -1 }; MAXRUN];
+@@ -436,6 +461,15 @@ pub fn unplace(sp: &Seg) {
+     let (lo, hi) = (s.lo, s.hi);
+     let fence = unsafe { vka_fence_last() };
+     let waited = unsafe { vka_wait_done(fence, vka_hang_ns()) } != 0 && unsafe { vka_hung() } == 0;
++    if super::shadow::on() {
++        super::shadow::remove(lo);
++        if waited {
++            // SAFETY: the memory is this library's and is mapped.
++            unsafe { vka::vkUnmapMemory(vka::v().dev, VkDeviceMemory(s.mem)) };
++        }
++        seg_free(&s, waited, fence);
++        return;
++    }
+     // SAFETY: the range is guest memory.
+     unsafe { nvn_dirty_hold(lo as *const c_void, n as usize) };
+     held_log::hold();
+@@ -775,7 +809,7 @@ pub fn compact(p: &mut Placing, lo: u64, hi: u64) -> bool {
+     }
+     // An exported alias is the host's own mmap of the memory's fd, and the driver's map of it lives
+     // elsewhere: unmap_placed would take that map down and a placed map is not what the alias is
+-    if segs[k].fd_alias {
++    if segs[k].fd_alias || super::shadow::on() {
+         return false;
+     }
+     let mem = VkDeviceMemory(segs[k].mem);
+diff --git a/crates/p3r-host/src/gfx/mem/pools.rs b/crates/p3r-host/src/gfx/mem/pools.rs
+index 922c8c2..2525e2a 100644
+--- a/crates/p3r-host/src/gfx/mem/pools.rs
++++ b/crates/p3r-host/src/gfx/mem/pools.rs
+@@ -86,7 +86,7 @@ fn can_place(size: u64) -> bool {
+         return false;
+     }
+     let d = unsafe { vka::v() };
+-    vka_ok() != 0 && (d.placed != 0 || d.fd_alias != 0)
++    vka_ok() != 0 && (d.placed != 0 || d.fd_alias != 0 || super::shadow::on())
+ }
+ 
+ /// The game makes a pool of `[mem, mem + size)`.
+diff --git a/crates/p3r-host/src/gfx/mem/shadow.rs b/crates/p3r-host/src/gfx/mem/shadow.rs
+new file mode 100644
+index 0000000..397bff3
+--- /dev/null
++++ b/crates/p3r-host/src/gfx/mem/shadow.rs
+@@ -0,0 +1,106 @@
++//! Experimental: GPUs with neither placed maps nor a mappable exported fd (Mali).
++//! A pool's buffer is its own mapped memory; the guest's pages are copied into it before every
++//! queue submit, page by page, only where they changed. Nothing is copied back from the GPU.
++
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Mutex, PoisonError};
++
++use crate::gfx::vka;
++use crate::{vlog, vred};
++
++const PAGE: usize = 4096;
++const CHUNK: usize = 16 * PAGE;
++
++struct Map {
++    lo: u64,
++    hi: u64,
++    to: usize,
++    seen: Vec<u64>,
++}
++
++static MAPS: Mutex<Vec<Map>> = Mutex::new(Vec::new());
++
++pub fn on() -> bool {
++    // SAFETY: the device's table is filled before anything asks.
++    let d = unsafe { vka::v() };
++    d.placed == 0 && d.fd_alias == 0
++}
++
++fn hash(p: &[u8]) -> u64 {
++    let mut h = 0x9e37_79b9_7f4a_7c15u64;
++    for w in p.chunks_exact(8) {
++        let v = u64::from_ne_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
++        h = (h.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
++    }
++    h | 1 // 0 means "never copied"
++}
++
++/// Guest bytes without a fault: an unreadable range answers false.
++fn read(from: u64, to: &mut [u8]) -> bool {
++    let local = libc::iovec { iov_base: to.as_mut_ptr().cast(), iov_len: to.len() };
++    let remote = libc::iovec { iov_base: from as *mut libc::c_void, iov_len: to.len() };
++    // SAFETY: the kernel checks the remote range; the local one is ours.
++    let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
++    n == to.len() as isize
++}
++
++/// Copies the changed pages of one map, the bytes copied.
++fn copy(m: &mut Map, buf: &mut [u8]) -> u64 {
++    let mut done = 0u64;
++    let mut off = 0usize;
++    let len = (m.hi - m.lo) as usize;
++    while off < len {
++        let n = CHUNK.min(len - off);
++        let whole = read(m.lo + off as u64, &mut buf[..n]);
++        for k in (0..n).step_by(PAGE) {
++            let page = &mut buf[k..k + PAGE];
++            if !whole && !read(m.lo + (off + k) as u64, page) {
++                continue;
++            }
++            let h = hash(page);
++            let i = (off + k) / PAGE;
++            if m.seen[i] != h {
++                // SAFETY: the mapping holds `len` bytes and the page lies in it.
++                unsafe { std::ptr::copy_nonoverlapping(page.as_ptr(), (m.to + off + k) as *mut u8, PAGE) };
++                m.seen[i] = h;
++                done += PAGE as u64;
++            }
++        }
++        off += n;
++    }
++    done
++}
++
++/// `[lo, hi)` is page aligned and `to` is the mapped memory of the same size.
++pub fn add(lo: u64, hi: u64, to: *mut u8) {
++    let mut m = Map { lo, hi, to: to as usize, seen: vec![0; ((hi - lo) as usize) / PAGE] };
++    let mut buf = vec![0u8; CHUNK];
++    copy(&mut m, &mut buf);
++    let mut g = MAPS.lock().unwrap_or_else(PoisonError::into_inner);
++    g.push(m);
++    vlog!("shadow: pool {lo:#x}+{:#x} added, {} maps", hi - lo, g.len());
++}
++
++pub fn remove(lo: u64) {
++    MAPS.lock().unwrap_or_else(PoisonError::into_inner).retain(|m| m.lo != lo);
++}
++
++/// Before a submit.
++pub fn sync() {
++    static N: AtomicU64 = AtomicU64::new(0);
++    let mut g = MAPS.lock().unwrap_or_else(PoisonError::into_inner);
++    if g.is_empty() {
++        return;
++    }
++    let t0 = std::time::Instant::now();
++    let mut buf = vec![0u8; CHUNK];
++    let (mut done, mut all) = (0u64, 0u64);
++    for m in g.iter_mut() {
++        all += m.hi - m.lo;
++        done += copy(m, &mut buf);
++    }
++    let n = N.fetch_add(1, Relaxed);
++    if n < 8 || n % 64 == 0 {
++        vred!("shadow sync {n}: {} KiB copied of {} MiB, {} ms", done >> 10, all >> 20, t0.elapsed().as_millis());
++    }
++}
+diff --git a/crates/p3r-host/src/gfx/vka/fns.rs b/crates/p3r-host/src/gfx/vka/fns.rs
+index 806427d..f2734de 100644
+--- a/crates/p3r-host/src/gfx/vka/fns.rs
++++ b/crates/p3r-host/src/gfx/vka/fns.rs
+@@ -424,6 +424,9 @@ pub unsafe fn vkDeviceWaitIdle(device: VkDevice) -> VkResult {
+ /// The Vulkan rules of `vkQueueSubmit`.
+ #[inline]
+ pub unsafe fn vkQueueSubmit(queue: VkQueue, submitCount: u32, pSubmits: *const VkSubmitInfo, fence: VkFence) -> VkResult {
++    if crate::gfx::mem::shadow::on() {
++        crate::gfx::mem::shadow::sync();
++    }
+     match unsafe { (*addr_of!(vk)).vkQueueSubmit } {
+         Some(f) => unsafe { f(queue, submitCount, pSubmits, fence) },
+         None => missing("vkQueueSubmit"),
