@@ -24,8 +24,8 @@ jobs:
           unzip -q /tmp/rilis.apk -d /tmp/rilis
           mkdir -p /tmp/bf/jni/arm64-v8a
           cp /tmp/rilis/lib/arm64-v8a/{libbloodframe.so,libc++_shared.so} /tmp/bf/jni/arm64-v8a/
-          cp -r /tmp/rilis/assets /tmp/bf/assets
-          rm -rf /tmp/bf/assets/{p3r,fonts,stamp}
+          mkdir -p /tmp/bf/assets
+          cp -r /tmp/rilis/assets/bloodframe /tmp/bf/assets/
 
       - name: Build
         env:
