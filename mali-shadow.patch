@@ -1,3 +1,40 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 6e4a50f..e3848d6 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2,6 +2,12 @@
+ # It is not intended for manual editing.
+ version = 4
+ 
++[[package]]
++name = "bcdec_rs"
++version = "0.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8d521509f38a9ab0fce76656a0416161ee5d42c1eab6672b958391e2ac7a0e31"
++
+ [[package]]
+ name = "libc"
+ version = "0.2.191"
+@@ -21,6 +27,7 @@ dependencies = [
+ name = "p3r-host"
+ version = "2.0.0"
+ dependencies = [
++ "bcdec_rs",
+  "libc",
+  "p3r-jni",
+ ]
+diff --git a/crates/p3r-host/Cargo.toml b/crates/p3r-host/Cargo.toml
+index fa0f145..423f66a 100644
+--- a/crates/p3r-host/Cargo.toml
++++ b/crates/p3r-host/Cargo.toml
+@@ -10,6 +10,7 @@ crate-type = ["staticlib", "rlib"]
+ 
+ [dependencies]
+ libc = "0.2"
++bcdec_rs = "=0.2.1"
+ 
+ [target.'cfg(target_os = "android")'.dependencies]
+ p3r-jni = { path = "../p3r-jni" }
 diff --git a/crates/p3r-host/src/gfx/draw/live.rs b/crates/p3r-host/src/gfx/draw/live.rs
 index 1121ef6..7d5916f 100644
 --- a/crates/p3r-host/src/gfx/draw/live.rs
@@ -38,7 +75,7 @@ index 6917dbb..1b83ead 100644
  pub mod swap;
  #[cfg(all(target_os = "android", not(test)))]
 diff --git a/crates/p3r-host/src/gfx/mem/placed.rs b/crates/p3r-host/src/gfx/mem/placed.rs
-index b75d135..42547b2 100644
+index b75d135..59fcc52 100644
 --- a/crates/p3r-host/src/gfx/mem/placed.rs
 +++ b/crates/p3r-host/src/gfx/mem/placed.rs
 @@ -271,6 +271,31 @@ pub fn place(p: &mut Placing, r: Range) -> Placed {
@@ -58,7 +95,7 @@ index b75d135..42547b2 100644
 +            }
 +            return Placed::Failed;
 +        }
-+        super::shadow::add(lo, hi, to.cast());
++        super::shadow::add(buf.0, lo, hi, to.cast());
 +        if d.bda != 0 {
 +            let bai = VkBufferDeviceAddressInfo { buffer: buf, ..Default::default() };
 +            // SAFETY: the buffer is bound to the memory.
@@ -113,10 +150,10 @@ index 922c8c2..2525e2a 100644
  /// The game makes a pool of `[mem, mem + size)`.
 diff --git a/crates/p3r-host/src/gfx/mem/shadow.rs b/crates/p3r-host/src/gfx/mem/shadow.rs
 new file mode 100644
-index 0000000..c92adb5
+index 0000000..1c7d9b3
 --- /dev/null
 +++ b/crates/p3r-host/src/gfx/mem/shadow.rs
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,119 @@
 +//! Experimental: GPUs with neither placed maps nor a mappable exported fd (Mali).
 +//! A pool's buffer is its own mapped memory; the guest's pages are copied into it before every
 +//! queue submit, page by page, only where they changed. Nothing is copied back from the GPU.
@@ -131,6 +168,7 @@ index 0000000..c92adb5
 +const CHUNK: usize = 16 * PAGE;
 +
 +struct Map {
++    buf: u64,
 +    lo: u64,
 +    hi: u64,
 +    to: usize,
@@ -191,8 +229,8 @@ index 0000000..c92adb5
 +}
 +
 +/// `[lo, hi)` is page aligned and `to` is the mapped memory of the same size.
-+pub fn add(lo: u64, hi: u64, to: *mut u8) {
-+    let mut m = Map { lo, hi, to: to as usize, seen: vec![0; ((hi - lo) as usize) / PAGE] };
++pub fn add(buf_handle: u64, lo: u64, hi: u64, to: *mut u8) {
++    let mut m = Map { buf: buf_handle, lo, hi, to: to as usize, seen: vec![0; ((hi - lo) as usize) / PAGE] };
 +    let mut buf = vec![0u8; CHUNK];
 +    copy(&mut m, &mut buf);
 +    let mut g = MAPS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -204,13 +242,16 @@ index 0000000..c92adb5
 +    MAPS.lock().unwrap_or_else(PoisonError::into_inner).retain(|m| m.lo != lo);
 +}
 +
-+/// The last line before a crash inside the driver names the call. The first 4000 only.
-+pub fn trace(name: &str) {
-+    static N: AtomicU64 = AtomicU64::new(0);
-+    if N.load(Relaxed) < 4000 && on() {
-+        let n = N.fetch_add(1, Relaxed);
-+        vred!("trace {n} {name}");
-+    }
++/// The guest's bytes behind `[off, off + to.len())` of a pool's buffer.
++pub fn read_buffer(buf: u64, off: u64, to: &mut [u8]) -> bool {
++    let lo = {
++        let g = MAPS.lock().unwrap_or_else(PoisonError::into_inner);
++        match g.iter().find(|m| m.buf == buf) {
++            Some(m) if off + to.len() as u64 <= m.hi - m.lo => m.lo,
++            _ => return false,
++        }
++    };
++    read(lo + off, to)
 +}
 +
 +/// Before a submit.
@@ -232,6 +273,192 @@ index 0000000..c92adb5
 +        vred!("shadow sync {n}: {} KiB copied of {} MiB, {} ms", done >> 10, all >> 20, t0.elapsed().as_millis());
 +    }
 +}
+diff --git a/crates/p3r-host/src/gfx/tex/bcdecode.rs b/crates/p3r-host/src/gfx/tex/bcdecode.rs
+new file mode 100644
+index 0000000..ca40f2e
+--- /dev/null
++++ b/crates/p3r-host/src/gfx/tex/bcdecode.rs
+@@ -0,0 +1,129 @@
++//! BC textures on GPUs without them (Mali): the image is RGBA8 and the blocks are decoded on the CPU.
++
++use std::collections::BTreeMap;
++use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++use std::sync::{Mutex, PoisonError};
++
++use crate::gfx::vk::*;
++
++/// VkFormat numbers of the block formats decoded here, and the bytes of one block.
++pub fn block_bytes(bc: u32) -> Option<usize> {
++    match bc {
++        131 | 133 | 139 => Some(8),        // BC1 RGB, BC1 RGBA, BC4
++        135 | 137 | 141 | 145 => Some(16), // BC2, BC3, BC5, BC7
++        _ => None,
++    }
++}
++
++/// Images made as RGBA8 in place of a BC format, by handle.
++static IMAGES: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
++static COUNT: AtomicUsize = AtomicUsize::new(0);
++
++pub fn register(image: u64, bc: u32) {
++    IMAGES.lock().unwrap_or_else(PoisonError::into_inner).insert(image, bc);
++    let n = COUNT.fetch_add(1, Relaxed);
++    if n < 8 || n % 256 == 0 {
++        crate::vred!("bc: image {} of VkFormat {bc} made as RGBA8", n + 1);
++    }
++}
++
++pub fn forget(image: u64) {
++    IMAGES.lock().unwrap_or_else(PoisonError::into_inner).remove(&image);
++}
++
++pub fn of(image: u64) -> Option<u32> {
++    IMAGES.lock().unwrap_or_else(PoisonError::into_inner).get(&image).copied()
++}
++
++thread_local! {
++    static OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// A copy whose buffer already holds RGBA8.
++pub fn own_copy(f: impl FnOnce()) {
++    OWN.with(|o| o.set(true));
++    f();
++    OWN.with(|o| o.set(false));
++}
++
++pub fn is_own() -> bool {
++    OWN.with(std::cell::Cell::get)
++}
++
++/// `bx * by` blocks into `out`, which holds `bx * 4 * by * 4 * 4` bytes, rows of `bx * 16`.
++pub fn decode(bc: u32, src: &[u8], bx: usize, by: usize, out: &mut [u8]) {
++    let Some(n) = block_bytes(bc) else { return };
++    let pitch = bx * 16;
++    for y in 0..by {
++        for x in 0..bx {
++            let b = &src[(y * bx + x) * n..][..n];
++            let mut t = [0u8; 64]; // 4x4 RGBA
++            match bc {
++                131 | 133 => bcdec_rs::bc1(b, &mut t, 16),
++                135 => bcdec_rs::bc2(b, &mut t, 16),
++                137 => bcdec_rs::bc3(b, &mut t, 16),
++                145 => bcdec_rs::bc7(b, &mut t, 16),
++                139 => {
++                    let mut r = [0u8; 16];
++                    bcdec_rs::bc4(b, &mut r, 4, false);
++                    for i in 0..16 {
++                        t[i * 4] = r[i];
++                        t[i * 4 + 3] = 255;
++                    }
++                }
++                _ => {
++                    let mut rg = [0u8; 32];
++                    bcdec_rs::bc5(b, &mut rg, 8, false);
++                    for i in 0..16 {
++                        t[i * 4] = rg[i * 2];
++                        t[i * 4 + 1] = rg[i * 2 + 1];
++                        t[i * 4 + 3] = 255;
++                    }
++                }
++            }
++            if bc == 131 {
++                for i in 0..16 {
++                    t[i * 4 + 3] = 255;
++                }
++            }
++            for row in 0..4 {
++                out[(y * 4 + row) * pitch + x * 16..][..16].copy_from_slice(&t[row * 16..][..16]);
++            }
++        }
++    }
++}
++
++/// A copy of BC blocks out of a shadow buffer into a decoded image: the guest's bytes are decoded into
++/// staging memory and that is copied. False: nothing could be copied.
++pub fn copy_from_guest(cb: VkCommandBuffer, src: VkBuffer, dst: VkImage, bc: u32, r: &VkBufferImageCopy) -> bool {
++    let Some(n) = block_bytes(bc) else { return false };
++    let e = r.imageExtent;
++    let bx = (e.width as usize).div_ceil(4);
++    let by = (e.height as usize).div_ceil(4);
++    let row = if r.bufferRowLength != 0 { (r.bufferRowLength as usize).div_ceil(4) } else { bx };
++    let high = if r.bufferImageHeight != 0 { (r.bufferImageHeight as usize).div_ceil(4) } else { by };
++    let slices = (e.depth as usize) * (r.imageSubresource.layerCount as usize);
++    if bx == 0 || by == 0 || slices == 0 || row < bx || high < by {
++        return false;
++    }
++    let slice = bx * 4 * by * 4 * 4;
++    let Some(s) = super::sys::scratch((slice * slices) as u64, 16) else { return false };
++    // SAFETY: the staging block holds that many bytes.
++    let out = unsafe { std::slice::from_raw_parts_mut(s.ptr, slice * slices) };
++    let mut blocks = vec![0u8; bx * by * n];
++    for z in 0..slices {
++        for y in 0..by {
++            let off = r.bufferOffset + ((z * high + y) * row * n) as u64;
++            if !crate::gfx::mem::shadow::read_buffer(src.0, off, &mut blocks[y * bx * n..][..bx * n]) {
++                return false;
++            }
++        }
++        decode(bc, &blocks, bx, by, &mut out[z * slice..][..slice]);
++    }
++    let mut c = *r;
++    c.bufferOffset = s.off;
++    c.bufferRowLength = (bx * 4) as u32;
++    c.bufferImageHeight = (by * 4) as u32;
++    own_copy(|| super::sys::cmd_copy_to_image(cb, s.buf, dst, std::slice::from_ref(&c)));
++    true
++}
+diff --git a/crates/p3r-host/src/gfx/tex/fmt.rs b/crates/p3r-host/src/gfx/tex/fmt.rs
+index 88892f0..b1c7a85 100644
+--- a/crates/p3r-host/src/gfx/tex/fmt.rs
++++ b/crates/p3r-host/src/gfx/tex/fmt.rs
+@@ -152,6 +152,18 @@ pub fn resolve(nf: i32, feats: &mut dyn FnMut(VkFormat) -> u32, bpb: &dyn Fn(i32
+         vk = VK_FORMAT_D32_SFLOAT;
+     }
+     if vk == VK_FORMAT_UNDEFINED || bpb == 0 || feats(vk) & (VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0 {
++        if matches!(vk, 131 | 133 | 135 | 137 | 139 | 141 | 145) && bpb != 0 {
++            let rgba = VK_FORMAT_R8G8B8A8_UNORM;
++            return Ok(Fmt {
++                vk: rgba,
++                view: if srgb { srgb_twin(rgba) } else { rgba },
++                kind,
++                srgb: srgb as u8,
++                bpb: bpb as u8,
++                bw: bw as u8,
++                bh: bh as u8,
++            });
++        }
+         return Err(vk);
+     }
+     Ok(Fmt {
+diff --git a/crates/p3r-host/src/gfx/tex/make.rs b/crates/p3r-host/src/gfx/tex/make.rs
+index 29b2d67..9c0e567 100644
+--- a/crates/p3r-host/src/gfx/tex/make.rs
++++ b/crates/p3r-host/src/gfx/tex/make.rs
+@@ -649,6 +649,10 @@ fn img_create_(c: &mut Cache, t: &Src, f: &Fmt, base: u32, res: bool, want: Want
+         return Err(Why::None);
+     }
+     im.img = img;
++    #[cfg(all(target_os = "android", not(test)))]
++    if f.vk == VK_FORMAT_R8G8B8A8_UNORM && f.compressed() {
++        super::bcdecode::register(img.0, fmt::nvn(d.format as i32).0 as u32);
++    }
+     let mr = sys::image_memory_requirements(img);
+     let mut mt = sys::mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+     if mt == u32::MAX {
+diff --git a/crates/p3r-host/src/gfx/tex/mod.rs b/crates/p3r-host/src/gfx/tex/mod.rs
+index 338da27..652e273 100644
+--- a/crates/p3r-host/src/gfx/tex/mod.rs
++++ b/crates/p3r-host/src/gfx/tex/mod.rs
+@@ -53,6 +53,8 @@ pub mod trace;
+ pub mod twin;
+ pub mod viewof;
+ pub mod whole;
++#[cfg(all(target_os = "android", not(test)))]
++pub mod bcdecode;
+ pub mod views;
+ pub mod wback;
+ pub mod writes;
 diff --git a/crates/p3r-host/src/gfx/tex/tiled.rs b/crates/p3r-host/src/gfx/tex/tiled.rs
 index f615245..45053bb 100644
 --- a/crates/p3r-host/src/gfx/tex/tiled.rs
@@ -246,8 +473,54 @@ index f615245..45053bb 100644
      let mut pf = 0u32;
      let mut sparse = 0i32;
      let live = if im.pgen != 0 { sys::pool_live(im.pool, &mut pf, &mut sparse) } else { 0 };
+diff --git a/crates/p3r-host/src/gfx/tex/whole.rs b/crates/p3r-host/src/gfx/tex/whole.rs
+index 726c70e..c527238 100644
+--- a/crates/p3r-host/src/gfx/tex/whole.rs
++++ b/crates/p3r-host/src/gfx/tex/whole.rs
+@@ -137,7 +137,31 @@ pub fn upload_whole(c: &mut Cache, im: *mut Img, t: &TexObj, cb: VkCommandBuffer
+                 imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
+                 imageExtent: VkExtent3D { width: w, height: h, depth: z },
+             };
+-            sys::cmd_copy_to_image(cb, s.buf, unsafe { (*im).img }, std::slice::from_ref(&r));
++            #[cfg(all(target_os = "android", not(test)))]
++            let done = match super::bcdecode::of(unsafe { (*im).img }.0) {
++                Some(bc) => {
++                    let (bx, by) = (bx as usize, by as usize);
++                    let slice = bx * by * 64;
++                    // SAFETY: the scratch holds `piece` bytes of blocks, written above.
++                    let blocks = unsafe { std::slice::from_raw_parts(s.ptr, piece as usize) }.to_vec();
++                    let Some(o) = sys::scratch((slice * z as usize) as u64, 16) else { return 0 };
++                    // SAFETY: the block holds that many bytes.
++                    let out = unsafe { std::slice::from_raw_parts_mut(o.ptr, slice * z as usize) };
++                    for k in 0..z as usize {
++                        super::bcdecode::decode(bc, &blocks[k * pitch * by..][..pitch * by], bx, by, &mut out[k * slice..][..slice]);
++                    }
++                    let mut c = r;
++                    c.bufferOffset = o.off;
++                    super::bcdecode::own_copy(|| sys::cmd_copy_to_image(cb, o.buf, unsafe { (*im).img }, std::slice::from_ref(&c)));
++                    true
++                }
++                None => false,
++            };
++            #[cfg(not(all(target_os = "android", not(test))))]
++            let done = false;
++            if !done {
++                sys::cmd_copy_to_image(cb, s.buf, unsafe { (*im).img }, std::slice::from_ref(&r));
++            }
+             bytes = bytes.wrapping_add(piece);
+             cb = sys::up_point(cb);
+             if cb.0 == 0 {
+@@ -337,7 +361,7 @@ pub fn parallel(im: *mut Img, t: &TexObj, cb: VkCommandBuffer) -> Option<u64> {
+     let f = unsafe { &(*im).f };
+     let d = &t.d;
+     let is3d = d.target == TARGET_3D;
+-    if unsafe { (*im).is_video != 0 } || d.flags & FLAGS_LINEAR != 0 || f.kind >= 3 {
++    if unsafe { (*im).is_video != 0 } || d.flags & FLAGS_LINEAR != 0 || f.kind >= 3 || (f.vk == VK_FORMAT_R8G8B8A8_UNORM && f.bw > 1) {
+         return None;
+     }
+     let levels = unsafe { (*im).levels };
 diff --git a/crates/p3r-host/src/gfx/vka/fns.rs b/crates/p3r-host/src/gfx/vka/fns.rs
-index 806427d..c05927f 100644
+index 806427d..23d24ca 100644
 --- a/crates/p3r-host/src/gfx/vka/fns.rs
 +++ b/crates/p3r-host/src/gfx/vka/fns.rs
 @@ -424,6 +424,9 @@ pub unsafe fn vkDeviceWaitIdle(device: VkDevice) -> VkResult {
@@ -260,459 +533,48 @@ index 806427d..c05927f 100644
      match unsafe { (*addr_of!(vk)).vkQueueSubmit } {
          Some(f) => unsafe { f(queue, submitCount, pSubmits, fence) },
          None => missing("vkQueueSubmit"),
-@@ -811,6 +814,7 @@ pub unsafe fn vkSetEvent(device: VkDevice, event: VkEvent) -> VkResult {
- /// The Vulkan rules of `vkCmdWaitEvents`.
+@@ -577,6 +580,7 @@ pub unsafe fn vkCreateImage(device: VkDevice, pCreateInfo: *const VkImageCreateI
+ /// The Vulkan rules of `vkDestroyImage`.
  #[inline]
- pub unsafe fn vkCmdWaitEvents(commandBuffer: VkCommandBuffer, eventCount: u32, pEvents: *const VkEvent, srcStageMask: VkPipelineStageFlags, dstStageMask: VkPipelineStageFlags, memoryBarrierCount: u32, pMemoryBarriers: *const VkMemoryBarrier, bufferMemoryBarrierCount: u32, pBufferMemoryBarriers: *const VkBufferMemoryBarrier, imageMemoryBarrierCount: u32, pImageMemoryBarriers: *const VkImageMemoryBarrier) {
-+    crate::gfx::mem::shadow::trace("vkCmdWaitEvents");
-     match unsafe { (*addr_of!(vk)).vkCmdWaitEvents } {
-         Some(f) => unsafe { f(commandBuffer, eventCount, pEvents, srcStageMask, dstStageMask, memoryBarrierCount, pMemoryBarriers, bufferMemoryBarrierCount, pBufferMemoryBarriers, imageMemoryBarrierCount, pImageMemoryBarriers) },
-         None => missing("vkCmdWaitEvents"),
-@@ -829,6 +833,7 @@ pub unsafe fn vkDestroyCommandPool(device: VkDevice, commandPool: VkCommandPool,
- /// The Vulkan rules of `vkCmdPipelineBarrier`.
- #[inline]
- pub unsafe fn vkCmdPipelineBarrier(commandBuffer: VkCommandBuffer, srcStageMask: VkPipelineStageFlags, dstStageMask: VkPipelineStageFlags, dependencyFlags: VkDependencyFlags, memoryBarrierCount: u32, pMemoryBarriers: *const VkMemoryBarrier, bufferMemoryBarrierCount: u32, pBufferMemoryBarriers: *const VkBufferMemoryBarrier, imageMemoryBarrierCount: u32, pImageMemoryBarriers: *const VkImageMemoryBarrier) {
-+    crate::gfx::mem::shadow::trace("vkCmdPipelineBarrier");
-     match unsafe { (*addr_of!(vk)).vkCmdPipelineBarrier } {
-         Some(f) => unsafe { f(commandBuffer, srcStageMask, dstStageMask, dependencyFlags, memoryBarrierCount, pMemoryBarriers, bufferMemoryBarrierCount, pBufferMemoryBarriers, imageMemoryBarrierCount, pImageMemoryBarriers) },
-         None => missing("vkCmdPipelineBarrier"),
-@@ -838,6 +843,7 @@ pub unsafe fn vkCmdPipelineBarrier(commandBuffer: VkCommandBuffer, srcStageMask:
- /// The Vulkan rules of `vkCmdCopyBuffer`.
- #[inline]
- pub unsafe fn vkCmdCopyBuffer(commandBuffer: VkCommandBuffer, srcBuffer: VkBuffer, dstBuffer: VkBuffer, regionCount: u32, pRegions: *const VkBufferCopy) {
-+    crate::gfx::mem::shadow::trace("vkCmdCopyBuffer");
-     match unsafe { (*addr_of!(vk)).vkCmdCopyBuffer } {
-         Some(f) => unsafe { f(commandBuffer, srcBuffer, dstBuffer, regionCount, pRegions) },
-         None => missing("vkCmdCopyBuffer"),
-@@ -847,6 +853,7 @@ pub unsafe fn vkCmdCopyBuffer(commandBuffer: VkCommandBuffer, srcBuffer: VkBuffe
- /// The Vulkan rules of `vkCmdUpdateBuffer`.
- #[inline]
- pub unsafe fn vkCmdUpdateBuffer(commandBuffer: VkCommandBuffer, dstBuffer: VkBuffer, dstOffset: VkDeviceSize, dataSize: VkDeviceSize, pData: *const c_void) {
-+    crate::gfx::mem::shadow::trace("vkCmdUpdateBuffer");
-     match unsafe { (*addr_of!(vk)).vkCmdUpdateBuffer } {
-         Some(f) => unsafe { f(commandBuffer, dstBuffer, dstOffset, dataSize, pData) },
-         None => missing("vkCmdUpdateBuffer"),
-@@ -856,6 +863,7 @@ pub unsafe fn vkCmdUpdateBuffer(commandBuffer: VkCommandBuffer, dstBuffer: VkBuf
- /// The Vulkan rules of `vkCmdFillBuffer`.
- #[inline]
- pub unsafe fn vkCmdFillBuffer(commandBuffer: VkCommandBuffer, dstBuffer: VkBuffer, dstOffset: VkDeviceSize, size: VkDeviceSize, data: u32) {
-+    crate::gfx::mem::shadow::trace("vkCmdFillBuffer");
-     match unsafe { (*addr_of!(vk)).vkCmdFillBuffer } {
-         Some(f) => unsafe { f(commandBuffer, dstBuffer, dstOffset, size, data) },
-         None => missing("vkCmdFillBuffer"),
-@@ -865,6 +873,7 @@ pub unsafe fn vkCmdFillBuffer(commandBuffer: VkCommandBuffer, dstBuffer: VkBuffe
+ pub unsafe fn vkDestroyImage(device: VkDevice, image: VkImage, pAllocator: *const VkAllocationCallbacks) {
++    crate::gfx::tex::bcdecode::forget(image.0);
+     match unsafe { (*addr_of!(vk)).vkDestroyImage } {
+         Some(f) => unsafe { f(device, image, pAllocator) },
+         None => missing("vkDestroyImage"),
+@@ -865,6 +869,15 @@ pub unsafe fn vkCmdFillBuffer(commandBuffer: VkCommandBuffer, dstBuffer: VkBuffe
  /// The Vulkan rules of `vkCmdCopyBufferToImage`.
  #[inline]
  pub unsafe fn vkCmdCopyBufferToImage(commandBuffer: VkCommandBuffer, srcBuffer: VkBuffer, dstImage: VkImage, dstImageLayout: VkImageLayout, regionCount: u32, pRegions: *const VkBufferImageCopy) {
-+    crate::gfx::mem::shadow::trace("vkCmdCopyBufferToImage");
++    if !crate::gfx::tex::bcdecode::is_own() {
++        if let Some(bc) = crate::gfx::tex::bcdecode::of(dstImage.0) {
++            // SAFETY: the caller's array of `regionCount` regions.
++            for r in unsafe { std::slice::from_raw_parts(pRegions, regionCount as usize) } {
++                crate::gfx::tex::bcdecode::copy_from_guest(commandBuffer, srcBuffer, dstImage, bc, r);
++            }
++            return;
++        }
++    }
      match unsafe { (*addr_of!(vk)).vkCmdCopyBufferToImage } {
          Some(f) => unsafe { f(commandBuffer, srcBuffer, dstImage, dstImageLayout, regionCount, pRegions) },
          None => missing("vkCmdCopyBufferToImage"),
-@@ -874,6 +883,7 @@ pub unsafe fn vkCmdCopyBufferToImage(commandBuffer: VkCommandBuffer, srcBuffer:
+@@ -874,6 +887,9 @@ pub unsafe fn vkCmdCopyBufferToImage(commandBuffer: VkCommandBuffer, srcBuffer:
  /// The Vulkan rules of `vkCmdCopyImageToBuffer`.
  #[inline]
  pub unsafe fn vkCmdCopyImageToBuffer(commandBuffer: VkCommandBuffer, srcImage: VkImage, srcImageLayout: VkImageLayout, dstBuffer: VkBuffer, regionCount: u32, pRegions: *const VkBufferImageCopy) {
-+    crate::gfx::mem::shadow::trace("vkCmdCopyImageToBuffer");
++    if crate::gfx::tex::bcdecode::of(srcImage.0).is_some() {
++        return;
++    }
      match unsafe { (*addr_of!(vk)).vkCmdCopyImageToBuffer } {
          Some(f) => unsafe { f(commandBuffer, srcImage, srcImageLayout, dstBuffer, regionCount, pRegions) },
          None => missing("vkCmdCopyImageToBuffer"),
-@@ -883,6 +893,7 @@ pub unsafe fn vkCmdCopyImageToBuffer(commandBuffer: VkCommandBuffer, srcImage: V
+@@ -883,6 +899,10 @@ pub unsafe fn vkCmdCopyImageToBuffer(commandBuffer: VkCommandBuffer, srcImage: V
  /// The Vulkan rules of `vkCmdCopyImage`.
  #[inline]
  pub unsafe fn vkCmdCopyImage(commandBuffer: VkCommandBuffer, srcImage: VkImage, srcImageLayout: VkImageLayout, dstImage: VkImage, dstImageLayout: VkImageLayout, regionCount: u32, pRegions: *const VkImageCopy) {
-+    crate::gfx::mem::shadow::trace("vkCmdCopyImage");
++    // raw copies between a decoded image and anything else would mix layouts
++    if crate::gfx::tex::bcdecode::of(srcImage.0).is_some() != crate::gfx::tex::bcdecode::of(dstImage.0).is_some() {
++        return;
++    }
      match unsafe { (*addr_of!(vk)).vkCmdCopyImage } {
          Some(f) => unsafe { f(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions) },
          None => missing("vkCmdCopyImage"),
-@@ -892,6 +903,7 @@ pub unsafe fn vkCmdCopyImage(commandBuffer: VkCommandBuffer, srcImage: VkImage,
- /// The Vulkan rules of `vkCmdBlitImage`.
- #[inline]
- pub unsafe fn vkCmdBlitImage(commandBuffer: VkCommandBuffer, srcImage: VkImage, srcImageLayout: VkImageLayout, dstImage: VkImage, dstImageLayout: VkImageLayout, regionCount: u32, pRegions: *const VkImageBlit, filter: VkFilter) {
-+    crate::gfx::mem::shadow::trace("vkCmdBlitImage");
-     match unsafe { (*addr_of!(vk)).vkCmdBlitImage } {
-         Some(f) => unsafe { f(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions, filter) },
-         None => missing("vkCmdBlitImage"),
-@@ -901,6 +913,7 @@ pub unsafe fn vkCmdBlitImage(commandBuffer: VkCommandBuffer, srcImage: VkImage,
- /// The Vulkan rules of `vkCmdResolveImage`.
- #[inline]
- pub unsafe fn vkCmdResolveImage(commandBuffer: VkCommandBuffer, srcImage: VkImage, srcImageLayout: VkImageLayout, dstImage: VkImage, dstImageLayout: VkImageLayout, regionCount: u32, pRegions: *const VkImageResolve) {
-+    crate::gfx::mem::shadow::trace("vkCmdResolveImage");
-     match unsafe { (*addr_of!(vk)).vkCmdResolveImage } {
-         Some(f) => unsafe { f(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions) },
-         None => missing("vkCmdResolveImage"),
-@@ -910,6 +923,7 @@ pub unsafe fn vkCmdResolveImage(commandBuffer: VkCommandBuffer, srcImage: VkImag
- /// The Vulkan rules of `vkCmdClearColorImage`.
- #[inline]
- pub unsafe fn vkCmdClearColorImage(commandBuffer: VkCommandBuffer, image: VkImage, imageLayout: VkImageLayout, pColor: *const VkClearColorValue, rangeCount: u32, pRanges: *const VkImageSubresourceRange) {
-+    crate::gfx::mem::shadow::trace("vkCmdClearColorImage");
-     match unsafe { (*addr_of!(vk)).vkCmdClearColorImage } {
-         Some(f) => unsafe { f(commandBuffer, image, imageLayout, pColor, rangeCount, pRanges) },
-         None => missing("vkCmdClearColorImage"),
-@@ -919,6 +933,7 @@ pub unsafe fn vkCmdClearColorImage(commandBuffer: VkCommandBuffer, image: VkImag
- /// The Vulkan rules of `vkCmdClearDepthStencilImage`.
- #[inline]
- pub unsafe fn vkCmdClearDepthStencilImage(commandBuffer: VkCommandBuffer, image: VkImage, imageLayout: VkImageLayout, pDepthStencil: *const VkClearDepthStencilValue, rangeCount: u32, pRanges: *const VkImageSubresourceRange) {
-+    crate::gfx::mem::shadow::trace("vkCmdClearDepthStencilImage");
-     match unsafe { (*addr_of!(vk)).vkCmdClearDepthStencilImage } {
-         Some(f) => unsafe { f(commandBuffer, image, imageLayout, pDepthStencil, rangeCount, pRanges) },
-         None => missing("vkCmdClearDepthStencilImage"),
-@@ -928,6 +943,7 @@ pub unsafe fn vkCmdClearDepthStencilImage(commandBuffer: VkCommandBuffer, image:
- /// The Vulkan rules of `vkCmdClearAttachments`.
- #[inline]
- pub unsafe fn vkCmdClearAttachments(commandBuffer: VkCommandBuffer, attachmentCount: u32, pAttachments: *const VkClearAttachment, rectCount: u32, pRects: *const VkClearRect) {
-+    crate::gfx::mem::shadow::trace("vkCmdClearAttachments");
-     match unsafe { (*addr_of!(vk)).vkCmdClearAttachments } {
-         Some(f) => unsafe { f(commandBuffer, attachmentCount, pAttachments, rectCount, pRects) },
-         None => missing("vkCmdClearAttachments"),
-@@ -937,6 +953,7 @@ pub unsafe fn vkCmdClearAttachments(commandBuffer: VkCommandBuffer, attachmentCo
- /// The Vulkan rules of `vkCmdBeginRendering`.
- #[inline]
- pub unsafe fn vkCmdBeginRendering(commandBuffer: VkCommandBuffer, pRenderingInfo: *const VkRenderingInfo) {
-+    crate::gfx::mem::shadow::trace("vkCmdBeginRendering");
-     match unsafe { (*addr_of!(vk)).vkCmdBeginRendering } {
-         Some(f) => unsafe { f(commandBuffer, pRenderingInfo) },
-         None => missing("vkCmdBeginRendering"),
-@@ -946,6 +963,7 @@ pub unsafe fn vkCmdBeginRendering(commandBuffer: VkCommandBuffer, pRenderingInfo
- /// The Vulkan rules of `vkCmdEndRendering`.
- #[inline]
- pub unsafe fn vkCmdEndRendering(commandBuffer: VkCommandBuffer) {
-+    crate::gfx::mem::shadow::trace("vkCmdEndRendering");
-     match unsafe { (*addr_of!(vk)).vkCmdEndRendering } {
-         Some(f) => unsafe { f(commandBuffer) },
-         None => missing("vkCmdEndRendering"),
-@@ -955,6 +973,7 @@ pub unsafe fn vkCmdEndRendering(commandBuffer: VkCommandBuffer) {
- /// The Vulkan rules of `vkCmdBeginRenderPass`.
- #[inline]
- pub unsafe fn vkCmdBeginRenderPass(commandBuffer: VkCommandBuffer, pRenderPassBegin: *const VkRenderPassBeginInfo, contents: VkSubpassContents) {
-+    crate::gfx::mem::shadow::trace("vkCmdBeginRenderPass");
-     match unsafe { (*addr_of!(vk)).vkCmdBeginRenderPass } {
-         Some(f) => unsafe { f(commandBuffer, pRenderPassBegin, contents) },
-         None => missing("vkCmdBeginRenderPass"),
-@@ -964,6 +983,7 @@ pub unsafe fn vkCmdBeginRenderPass(commandBuffer: VkCommandBuffer, pRenderPassBe
- /// The Vulkan rules of `vkCmdEndRenderPass`.
- #[inline]
- pub unsafe fn vkCmdEndRenderPass(commandBuffer: VkCommandBuffer) {
-+    crate::gfx::mem::shadow::trace("vkCmdEndRenderPass");
-     match unsafe { (*addr_of!(vk)).vkCmdEndRenderPass } {
-         Some(f) => unsafe { f(commandBuffer) },
-         None => missing("vkCmdEndRenderPass"),
-@@ -1225,6 +1245,7 @@ pub unsafe fn vkDestroyBufferView(device: VkDevice, bufferView: VkBufferView, pA
- /// The Vulkan rules of `vkCmdBindPipeline`.
- #[inline]
- pub unsafe fn vkCmdBindPipeline(commandBuffer: VkCommandBuffer, pipelineBindPoint: VkPipelineBindPoint, pipeline: VkPipeline) {
-+    crate::gfx::mem::shadow::trace("vkCmdBindPipeline");
-     match unsafe { (*addr_of!(vk)).vkCmdBindPipeline } {
-         Some(f) => unsafe { f(commandBuffer, pipelineBindPoint, pipeline) },
-         None => missing("vkCmdBindPipeline"),
-@@ -1234,6 +1255,7 @@ pub unsafe fn vkCmdBindPipeline(commandBuffer: VkCommandBuffer, pipelineBindPoin
- /// The Vulkan rules of `vkCmdBindDescriptorSets`.
- #[inline]
- pub unsafe fn vkCmdBindDescriptorSets(commandBuffer: VkCommandBuffer, pipelineBindPoint: VkPipelineBindPoint, layout: VkPipelineLayout, firstSet: u32, descriptorSetCount: u32, pDescriptorSets: *const VkDescriptorSet, dynamicOffsetCount: u32, pDynamicOffsets: *const u32) {
-+    crate::gfx::mem::shadow::trace("vkCmdBindDescriptorSets");
-     match unsafe { (*addr_of!(vk)).vkCmdBindDescriptorSets } {
-         Some(f) => unsafe { f(commandBuffer, pipelineBindPoint, layout, firstSet, descriptorSetCount, pDescriptorSets, dynamicOffsetCount, pDynamicOffsets) },
-         None => missing("vkCmdBindDescriptorSets"),
-@@ -1243,6 +1265,7 @@ pub unsafe fn vkCmdBindDescriptorSets(commandBuffer: VkCommandBuffer, pipelineBi
- /// The Vulkan rules of `vkCmdBindVertexBuffers2`.
- #[inline]
- pub unsafe fn vkCmdBindVertexBuffers2(commandBuffer: VkCommandBuffer, firstBinding: u32, bindingCount: u32, pBuffers: *const VkBuffer, pOffsets: *const VkDeviceSize, pSizes: *const VkDeviceSize, pStrides: *const VkDeviceSize) {
-+    crate::gfx::mem::shadow::trace("vkCmdBindVertexBuffers2");
-     match unsafe { (*addr_of!(vk)).vkCmdBindVertexBuffers2 } {
-         Some(f) => unsafe { f(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets, pSizes, pStrides) },
-         None => missing("vkCmdBindVertexBuffers2"),
-@@ -1252,6 +1275,7 @@ pub unsafe fn vkCmdBindVertexBuffers2(commandBuffer: VkCommandBuffer, firstBindi
- /// The Vulkan rules of `vkCmdBindIndexBuffer`.
- #[inline]
- pub unsafe fn vkCmdBindIndexBuffer(commandBuffer: VkCommandBuffer, buffer: VkBuffer, offset: VkDeviceSize, indexType: VkIndexType) {
-+    crate::gfx::mem::shadow::trace("vkCmdBindIndexBuffer");
-     match unsafe { (*addr_of!(vk)).vkCmdBindIndexBuffer } {
-         Some(f) => unsafe { f(commandBuffer, buffer, offset, indexType) },
-         None => missing("vkCmdBindIndexBuffer"),
-@@ -1261,6 +1285,7 @@ pub unsafe fn vkCmdBindIndexBuffer(commandBuffer: VkCommandBuffer, buffer: VkBuf
- /// The Vulkan rules of `vkCmdBindIndexBuffer2KHR`.
- #[inline]
- pub unsafe fn vkCmdBindIndexBuffer2KHR(commandBuffer: VkCommandBuffer, buffer: VkBuffer, offset: VkDeviceSize, size: VkDeviceSize, indexType: VkIndexType) {
-+    crate::gfx::mem::shadow::trace("vkCmdBindIndexBuffer2KHR");
-     match unsafe { (*addr_of!(vk)).vkCmdBindIndexBuffer2KHR } {
-         Some(f) => unsafe { f(commandBuffer, buffer, offset, size, indexType) },
-         None => missing("vkCmdBindIndexBuffer2KHR"),
-@@ -1270,6 +1295,7 @@ pub unsafe fn vkCmdBindIndexBuffer2KHR(commandBuffer: VkCommandBuffer, buffer: V
- /// The Vulkan rules of `vkCmdDraw`.
- #[inline]
- pub unsafe fn vkCmdDraw(commandBuffer: VkCommandBuffer, vertexCount: u32, instanceCount: u32, firstVertex: u32, firstInstance: u32) {
-+    crate::gfx::mem::shadow::trace("vkCmdDraw");
-     match unsafe { (*addr_of!(vk)).vkCmdDraw } {
-         Some(f) => unsafe { f(commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance) },
-         None => missing("vkCmdDraw"),
-@@ -1279,6 +1305,7 @@ pub unsafe fn vkCmdDraw(commandBuffer: VkCommandBuffer, vertexCount: u32, instan
- /// The Vulkan rules of `vkCmdDrawIndexed`.
- #[inline]
- pub unsafe fn vkCmdDrawIndexed(commandBuffer: VkCommandBuffer, indexCount: u32, instanceCount: u32, firstIndex: u32, vertexOffset: i32, firstInstance: u32) {
-+    crate::gfx::mem::shadow::trace("vkCmdDrawIndexed");
-     match unsafe { (*addr_of!(vk)).vkCmdDrawIndexed } {
-         Some(f) => unsafe { f(commandBuffer, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance) },
-         None => missing("vkCmdDrawIndexed"),
-@@ -1288,6 +1315,7 @@ pub unsafe fn vkCmdDrawIndexed(commandBuffer: VkCommandBuffer, indexCount: u32,
- /// The Vulkan rules of `vkCmdDrawIndirect`.
- #[inline]
- pub unsafe fn vkCmdDrawIndirect(commandBuffer: VkCommandBuffer, buffer: VkBuffer, offset: VkDeviceSize, drawCount: u32, stride: u32) {
-+    crate::gfx::mem::shadow::trace("vkCmdDrawIndirect");
-     match unsafe { (*addr_of!(vk)).vkCmdDrawIndirect } {
-         Some(f) => unsafe { f(commandBuffer, buffer, offset, drawCount, stride) },
-         None => missing("vkCmdDrawIndirect"),
-@@ -1297,6 +1325,7 @@ pub unsafe fn vkCmdDrawIndirect(commandBuffer: VkCommandBuffer, buffer: VkBuffer
- /// The Vulkan rules of `vkCmdDrawIndexedIndirect`.
- #[inline]
- pub unsafe fn vkCmdDrawIndexedIndirect(commandBuffer: VkCommandBuffer, buffer: VkBuffer, offset: VkDeviceSize, drawCount: u32, stride: u32) {
-+    crate::gfx::mem::shadow::trace("vkCmdDrawIndexedIndirect");
-     match unsafe { (*addr_of!(vk)).vkCmdDrawIndexedIndirect } {
-         Some(f) => unsafe { f(commandBuffer, buffer, offset, drawCount, stride) },
-         None => missing("vkCmdDrawIndexedIndirect"),
-@@ -1306,6 +1335,7 @@ pub unsafe fn vkCmdDrawIndexedIndirect(commandBuffer: VkCommandBuffer, buffer: V
- /// The Vulkan rules of `vkCmdDispatch`.
- #[inline]
- pub unsafe fn vkCmdDispatch(commandBuffer: VkCommandBuffer, groupCountX: u32, groupCountY: u32, groupCountZ: u32) {
-+    crate::gfx::mem::shadow::trace("vkCmdDispatch");
-     match unsafe { (*addr_of!(vk)).vkCmdDispatch } {
-         Some(f) => unsafe { f(commandBuffer, groupCountX, groupCountY, groupCountZ) },
-         None => missing("vkCmdDispatch"),
-@@ -1315,6 +1345,7 @@ pub unsafe fn vkCmdDispatch(commandBuffer: VkCommandBuffer, groupCountX: u32, gr
- /// The Vulkan rules of `vkCmdDispatchIndirect`.
- #[inline]
- pub unsafe fn vkCmdDispatchIndirect(commandBuffer: VkCommandBuffer, buffer: VkBuffer, offset: VkDeviceSize) {
-+    crate::gfx::mem::shadow::trace("vkCmdDispatchIndirect");
-     match unsafe { (*addr_of!(vk)).vkCmdDispatchIndirect } {
-         Some(f) => unsafe { f(commandBuffer, buffer, offset) },
-         None => missing("vkCmdDispatchIndirect"),
-@@ -1324,6 +1355,7 @@ pub unsafe fn vkCmdDispatchIndirect(commandBuffer: VkCommandBuffer, buffer: VkBu
- /// The Vulkan rules of `vkCmdDispatchBase`.
- #[inline]
- pub unsafe fn vkCmdDispatchBase(commandBuffer: VkCommandBuffer, baseGroupX: u32, baseGroupY: u32, baseGroupZ: u32, groupCountX: u32, groupCountY: u32, groupCountZ: u32) {
-+    crate::gfx::mem::shadow::trace("vkCmdDispatchBase");
-     match unsafe { (*addr_of!(vk)).vkCmdDispatchBase } {
-         Some(f) => unsafe { f(commandBuffer, baseGroupX, baseGroupY, baseGroupZ, groupCountX, groupCountY, groupCountZ) },
-         None => missing("vkCmdDispatchBase"),
-@@ -1333,6 +1365,7 @@ pub unsafe fn vkCmdDispatchBase(commandBuffer: VkCommandBuffer, baseGroupX: u32,
- /// The Vulkan rules of `vkCmdSetViewport`.
- #[inline]
- pub unsafe fn vkCmdSetViewport(commandBuffer: VkCommandBuffer, firstViewport: u32, viewportCount: u32, pViewports: *const VkViewport) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetViewport");
-     match unsafe { (*addr_of!(vk)).vkCmdSetViewport } {
-         Some(f) => unsafe { f(commandBuffer, firstViewport, viewportCount, pViewports) },
-         None => missing("vkCmdSetViewport"),
-@@ -1342,6 +1375,7 @@ pub unsafe fn vkCmdSetViewport(commandBuffer: VkCommandBuffer, firstViewport: u3
- /// The Vulkan rules of `vkCmdSetScissor`.
- #[inline]
- pub unsafe fn vkCmdSetScissor(commandBuffer: VkCommandBuffer, firstScissor: u32, scissorCount: u32, pScissors: *const VkRect2D) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetScissor");
-     match unsafe { (*addr_of!(vk)).vkCmdSetScissor } {
-         Some(f) => unsafe { f(commandBuffer, firstScissor, scissorCount, pScissors) },
-         None => missing("vkCmdSetScissor"),
-@@ -1351,6 +1385,7 @@ pub unsafe fn vkCmdSetScissor(commandBuffer: VkCommandBuffer, firstScissor: u32,
- /// The Vulkan rules of `vkCmdSetCullMode`.
- #[inline]
- pub unsafe fn vkCmdSetCullMode(commandBuffer: VkCommandBuffer, cullMode: VkCullModeFlags) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetCullMode");
-     match unsafe { (*addr_of!(vk)).vkCmdSetCullMode } {
-         Some(f) => unsafe { f(commandBuffer, cullMode) },
-         None => missing("vkCmdSetCullMode"),
-@@ -1360,6 +1395,7 @@ pub unsafe fn vkCmdSetCullMode(commandBuffer: VkCommandBuffer, cullMode: VkCullM
- /// The Vulkan rules of `vkCmdSetFrontFace`.
- #[inline]
- pub unsafe fn vkCmdSetFrontFace(commandBuffer: VkCommandBuffer, frontFace: VkFrontFace) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetFrontFace");
-     match unsafe { (*addr_of!(vk)).vkCmdSetFrontFace } {
-         Some(f) => unsafe { f(commandBuffer, frontFace) },
-         None => missing("vkCmdSetFrontFace"),
-@@ -1369,6 +1405,7 @@ pub unsafe fn vkCmdSetFrontFace(commandBuffer: VkCommandBuffer, frontFace: VkFro
- /// The Vulkan rules of `vkCmdSetPrimitiveTopology`.
- #[inline]
- pub unsafe fn vkCmdSetPrimitiveTopology(commandBuffer: VkCommandBuffer, primitiveTopology: VkPrimitiveTopology) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetPrimitiveTopology");
-     match unsafe { (*addr_of!(vk)).vkCmdSetPrimitiveTopology } {
-         Some(f) => unsafe { f(commandBuffer, primitiveTopology) },
-         None => missing("vkCmdSetPrimitiveTopology"),
-@@ -1378,6 +1415,7 @@ pub unsafe fn vkCmdSetPrimitiveTopology(commandBuffer: VkCommandBuffer, primitiv
- /// The Vulkan rules of `vkCmdSetAttachmentFeedbackLoopEnableEXT`.
- #[inline]
- pub unsafe fn vkCmdSetAttachmentFeedbackLoopEnableEXT(commandBuffer: VkCommandBuffer, aspectMask: VkImageAspectFlags) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetAttachmentFeedbackLoopEnableEXT");
-     match unsafe { (*addr_of!(vk)).vkCmdSetAttachmentFeedbackLoopEnableEXT } {
-         Some(f) => unsafe { f(commandBuffer, aspectMask) },
-         None => missing("vkCmdSetAttachmentFeedbackLoopEnableEXT"),
-@@ -1387,6 +1425,7 @@ pub unsafe fn vkCmdSetAttachmentFeedbackLoopEnableEXT(commandBuffer: VkCommandBu
- /// The Vulkan rules of `vkCmdSetDepthTestEnable`.
- #[inline]
- pub unsafe fn vkCmdSetDepthTestEnable(commandBuffer: VkCommandBuffer, depthTestEnable: VkBool32) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetDepthTestEnable");
-     match unsafe { (*addr_of!(vk)).vkCmdSetDepthTestEnable } {
-         Some(f) => unsafe { f(commandBuffer, depthTestEnable) },
-         None => missing("vkCmdSetDepthTestEnable"),
-@@ -1396,6 +1435,7 @@ pub unsafe fn vkCmdSetDepthTestEnable(commandBuffer: VkCommandBuffer, depthTestE
- /// The Vulkan rules of `vkCmdSetDepthWriteEnable`.
- #[inline]
- pub unsafe fn vkCmdSetDepthWriteEnable(commandBuffer: VkCommandBuffer, depthWriteEnable: VkBool32) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetDepthWriteEnable");
-     match unsafe { (*addr_of!(vk)).vkCmdSetDepthWriteEnable } {
-         Some(f) => unsafe { f(commandBuffer, depthWriteEnable) },
-         None => missing("vkCmdSetDepthWriteEnable"),
-@@ -1405,6 +1445,7 @@ pub unsafe fn vkCmdSetDepthWriteEnable(commandBuffer: VkCommandBuffer, depthWrit
- /// The Vulkan rules of `vkCmdSetDepthCompareOp`.
- #[inline]
- pub unsafe fn vkCmdSetDepthCompareOp(commandBuffer: VkCommandBuffer, depthCompareOp: VkCompareOp) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetDepthCompareOp");
-     match unsafe { (*addr_of!(vk)).vkCmdSetDepthCompareOp } {
-         Some(f) => unsafe { f(commandBuffer, depthCompareOp) },
-         None => missing("vkCmdSetDepthCompareOp"),
-@@ -1414,6 +1455,7 @@ pub unsafe fn vkCmdSetDepthCompareOp(commandBuffer: VkCommandBuffer, depthCompar
- /// The Vulkan rules of `vkCmdSetDepthBoundsTestEnable`.
- #[inline]
- pub unsafe fn vkCmdSetDepthBoundsTestEnable(commandBuffer: VkCommandBuffer, depthBoundsTestEnable: VkBool32) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetDepthBoundsTestEnable");
-     match unsafe { (*addr_of!(vk)).vkCmdSetDepthBoundsTestEnable } {
-         Some(f) => unsafe { f(commandBuffer, depthBoundsTestEnable) },
-         None => missing("vkCmdSetDepthBoundsTestEnable"),
-@@ -1423,6 +1465,7 @@ pub unsafe fn vkCmdSetDepthBoundsTestEnable(commandBuffer: VkCommandBuffer, dept
- /// The Vulkan rules of `vkCmdSetStencilTestEnable`.
- #[inline]
- pub unsafe fn vkCmdSetStencilTestEnable(commandBuffer: VkCommandBuffer, stencilTestEnable: VkBool32) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetStencilTestEnable");
-     match unsafe { (*addr_of!(vk)).vkCmdSetStencilTestEnable } {
-         Some(f) => unsafe { f(commandBuffer, stencilTestEnable) },
-         None => missing("vkCmdSetStencilTestEnable"),
-@@ -1432,6 +1475,7 @@ pub unsafe fn vkCmdSetStencilTestEnable(commandBuffer: VkCommandBuffer, stencilT
- /// The Vulkan rules of `vkCmdSetStencilOp`.
- #[inline]
- pub unsafe fn vkCmdSetStencilOp(commandBuffer: VkCommandBuffer, faceMask: VkStencilFaceFlags, failOp: VkStencilOp, passOp: VkStencilOp, depthFailOp: VkStencilOp, compareOp: VkCompareOp) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetStencilOp");
-     match unsafe { (*addr_of!(vk)).vkCmdSetStencilOp } {
-         Some(f) => unsafe { f(commandBuffer, faceMask, failOp, passOp, depthFailOp, compareOp) },
-         None => missing("vkCmdSetStencilOp"),
-@@ -1441,6 +1485,7 @@ pub unsafe fn vkCmdSetStencilOp(commandBuffer: VkCommandBuffer, faceMask: VkSten
- /// The Vulkan rules of `vkCmdSetStencilCompareMask`.
- #[inline]
- pub unsafe fn vkCmdSetStencilCompareMask(commandBuffer: VkCommandBuffer, faceMask: VkStencilFaceFlags, compareMask: u32) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetStencilCompareMask");
-     match unsafe { (*addr_of!(vk)).vkCmdSetStencilCompareMask } {
-         Some(f) => unsafe { f(commandBuffer, faceMask, compareMask) },
-         None => missing("vkCmdSetStencilCompareMask"),
-@@ -1450,6 +1495,7 @@ pub unsafe fn vkCmdSetStencilCompareMask(commandBuffer: VkCommandBuffer, faceMas
- /// The Vulkan rules of `vkCmdSetStencilWriteMask`.
- #[inline]
- pub unsafe fn vkCmdSetStencilWriteMask(commandBuffer: VkCommandBuffer, faceMask: VkStencilFaceFlags, writeMask: u32) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetStencilWriteMask");
-     match unsafe { (*addr_of!(vk)).vkCmdSetStencilWriteMask } {
-         Some(f) => unsafe { f(commandBuffer, faceMask, writeMask) },
-         None => missing("vkCmdSetStencilWriteMask"),
-@@ -1459,6 +1505,7 @@ pub unsafe fn vkCmdSetStencilWriteMask(commandBuffer: VkCommandBuffer, faceMask:
- /// The Vulkan rules of `vkCmdSetStencilReference`.
- #[inline]
- pub unsafe fn vkCmdSetStencilReference(commandBuffer: VkCommandBuffer, faceMask: VkStencilFaceFlags, reference: u32) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetStencilReference");
-     match unsafe { (*addr_of!(vk)).vkCmdSetStencilReference } {
-         Some(f) => unsafe { f(commandBuffer, faceMask, reference) },
-         None => missing("vkCmdSetStencilReference"),
-@@ -1468,6 +1515,7 @@ pub unsafe fn vkCmdSetStencilReference(commandBuffer: VkCommandBuffer, faceMask:
- /// The Vulkan rules of `vkCmdSetDepthBias`.
- #[inline]
- pub unsafe fn vkCmdSetDepthBias(commandBuffer: VkCommandBuffer, depthBiasConstantFactor: f32, depthBiasClamp: f32, depthBiasSlopeFactor: f32) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetDepthBias");
-     match unsafe { (*addr_of!(vk)).vkCmdSetDepthBias } {
-         Some(f) => unsafe { f(commandBuffer, depthBiasConstantFactor, depthBiasClamp, depthBiasSlopeFactor) },
-         None => missing("vkCmdSetDepthBias"),
-@@ -1477,6 +1525,7 @@ pub unsafe fn vkCmdSetDepthBias(commandBuffer: VkCommandBuffer, depthBiasConstan
- /// The Vulkan rules of `vkCmdSetDepthBiasEnable`.
- #[inline]
- pub unsafe fn vkCmdSetDepthBiasEnable(commandBuffer: VkCommandBuffer, depthBiasEnable: VkBool32) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetDepthBiasEnable");
-     match unsafe { (*addr_of!(vk)).vkCmdSetDepthBiasEnable } {
-         Some(f) => unsafe { f(commandBuffer, depthBiasEnable) },
-         None => missing("vkCmdSetDepthBiasEnable"),
-@@ -1486,6 +1535,7 @@ pub unsafe fn vkCmdSetDepthBiasEnable(commandBuffer: VkCommandBuffer, depthBiasE
- /// The Vulkan rules of `vkCmdSetRasterizerDiscardEnable`.
- #[inline]
- pub unsafe fn vkCmdSetRasterizerDiscardEnable(commandBuffer: VkCommandBuffer, rasterizerDiscardEnable: VkBool32) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetRasterizerDiscardEnable");
-     match unsafe { (*addr_of!(vk)).vkCmdSetRasterizerDiscardEnable } {
-         Some(f) => unsafe { f(commandBuffer, rasterizerDiscardEnable) },
-         None => missing("vkCmdSetRasterizerDiscardEnable"),
-@@ -1495,6 +1545,7 @@ pub unsafe fn vkCmdSetRasterizerDiscardEnable(commandBuffer: VkCommandBuffer, ra
- /// The Vulkan rules of `vkCmdSetPrimitiveRestartEnable`.
- #[inline]
- pub unsafe fn vkCmdSetPrimitiveRestartEnable(commandBuffer: VkCommandBuffer, primitiveRestartEnable: VkBool32) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetPrimitiveRestartEnable");
-     match unsafe { (*addr_of!(vk)).vkCmdSetPrimitiveRestartEnable } {
-         Some(f) => unsafe { f(commandBuffer, primitiveRestartEnable) },
-         None => missing("vkCmdSetPrimitiveRestartEnable"),
-@@ -1504,6 +1555,7 @@ pub unsafe fn vkCmdSetPrimitiveRestartEnable(commandBuffer: VkCommandBuffer, pri
- /// The Vulkan rules of `vkCmdSetBlendConstants`.
- #[inline]
- pub unsafe fn vkCmdSetBlendConstants(commandBuffer: VkCommandBuffer, blendConstants: *const f32) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetBlendConstants");
-     match unsafe { (*addr_of!(vk)).vkCmdSetBlendConstants } {
-         Some(f) => unsafe { f(commandBuffer, blendConstants) },
-         None => missing("vkCmdSetBlendConstants"),
-@@ -1513,6 +1565,7 @@ pub unsafe fn vkCmdSetBlendConstants(commandBuffer: VkCommandBuffer, blendConsta
- /// The Vulkan rules of `vkCmdSetLineWidth`.
- #[inline]
- pub unsafe fn vkCmdSetLineWidth(commandBuffer: VkCommandBuffer, lineWidth: f32) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetLineWidth");
-     match unsafe { (*addr_of!(vk)).vkCmdSetLineWidth } {
-         Some(f) => unsafe { f(commandBuffer, lineWidth) },
-         None => missing("vkCmdSetLineWidth"),
-@@ -1522,6 +1575,7 @@ pub unsafe fn vkCmdSetLineWidth(commandBuffer: VkCommandBuffer, lineWidth: f32)
- /// The Vulkan rules of `vkCmdPushDescriptorSetKHR`.
- #[inline]
- pub unsafe fn vkCmdPushDescriptorSetKHR(commandBuffer: VkCommandBuffer, pipelineBindPoint: VkPipelineBindPoint, layout: VkPipelineLayout, set: u32, descriptorWriteCount: u32, pDescriptorWrites: *const VkWriteDescriptorSet) {
-+    crate::gfx::mem::shadow::trace("vkCmdPushDescriptorSetKHR");
-     match unsafe { (*addr_of!(vk)).vkCmdPushDescriptorSetKHR } {
-         Some(f) => unsafe { f(commandBuffer, pipelineBindPoint, layout, set, descriptorWriteCount, pDescriptorWrites) },
-         None => missing("vkCmdPushDescriptorSetKHR"),
-@@ -1531,6 +1585,7 @@ pub unsafe fn vkCmdPushDescriptorSetKHR(commandBuffer: VkCommandBuffer, pipeline
- /// The Vulkan rules of `vkCmdSetVertexInputEXT`.
- #[inline]
- pub unsafe fn vkCmdSetVertexInputEXT(commandBuffer: VkCommandBuffer, vertexBindingDescriptionCount: u32, pVertexBindingDescriptions: *const VkVertexInputBindingDescription2EXT, vertexAttributeDescriptionCount: u32, pVertexAttributeDescriptions: *const VkVertexInputAttributeDescription2EXT) {
-+    crate::gfx::mem::shadow::trace("vkCmdSetVertexInputEXT");
-     match unsafe { (*addr_of!(vk)).vkCmdSetVertexInputEXT } {
-         Some(f) => unsafe { f(commandBuffer, vertexBindingDescriptionCount, pVertexBindingDescriptions, vertexAttributeDescriptionCount, pVertexAttributeDescriptions) },
-         None => missing("vkCmdSetVertexInputEXT"),
-@@ -1540,6 +1595,7 @@ pub unsafe fn vkCmdSetVertexInputEXT(commandBuffer: VkCommandBuffer, vertexBindi
- /// The Vulkan rules of `vkCmdPushConstants`.
- #[inline]
- pub unsafe fn vkCmdPushConstants(commandBuffer: VkCommandBuffer, layout: VkPipelineLayout, stageFlags: VkShaderStageFlags, offset: u32, size: u32, pValues: *const c_void) {
-+    crate::gfx::mem::shadow::trace("vkCmdPushConstants");
-     match unsafe { (*addr_of!(vk)).vkCmdPushConstants } {
-         Some(f) => unsafe { f(commandBuffer, layout, stageFlags, offset, size, pValues) },
-         None => missing("vkCmdPushConstants"),
-@@ -1549,6 +1605,7 @@ pub unsafe fn vkCmdPushConstants(commandBuffer: VkCommandBuffer, layout: VkPipel
- /// The Vulkan rules of `vkCmdDrawIndirectCount`.
- #[inline]
- pub unsafe fn vkCmdDrawIndirectCount(commandBuffer: VkCommandBuffer, buffer: VkBuffer, offset: VkDeviceSize, countBuffer: VkBuffer, countBufferOffset: VkDeviceSize, maxDrawCount: u32, stride: u32) {
-+    crate::gfx::mem::shadow::trace("vkCmdDrawIndirectCount");
-     match unsafe { (*addr_of!(vk)).vkCmdDrawIndirectCount } {
-         Some(f) => unsafe { f(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride) },
-         None => missing("vkCmdDrawIndirectCount"),
-@@ -1558,6 +1615,7 @@ pub unsafe fn vkCmdDrawIndirectCount(commandBuffer: VkCommandBuffer, buffer: VkB
- /// The Vulkan rules of `vkCmdDrawIndexedIndirectCount`.
- #[inline]
- pub unsafe fn vkCmdDrawIndexedIndirectCount(commandBuffer: VkCommandBuffer, buffer: VkBuffer, offset: VkDeviceSize, countBuffer: VkBuffer, countBufferOffset: VkDeviceSize, maxDrawCount: u32, stride: u32) {
-+    crate::gfx::mem::shadow::trace("vkCmdDrawIndexedIndirectCount");
-     match unsafe { (*addr_of!(vk)).vkCmdDrawIndexedIndirectCount } {
-         Some(f) => unsafe { f(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride) },
-         None => missing("vkCmdDrawIndexedIndirectCount"),
-@@ -1567,6 +1625,7 @@ pub unsafe fn vkCmdDrawIndexedIndirectCount(commandBuffer: VkCommandBuffer, buff
- /// The Vulkan rules of `vkCmdBeginQuery`.
- #[inline]
- pub unsafe fn vkCmdBeginQuery(commandBuffer: VkCommandBuffer, queryPool: VkQueryPool, query: u32, flags: VkQueryControlFlags) {
-+    crate::gfx::mem::shadow::trace("vkCmdBeginQuery");
-     match unsafe { (*addr_of!(vk)).vkCmdBeginQuery } {
-         Some(f) => unsafe { f(commandBuffer, queryPool, query, flags) },
-         None => missing("vkCmdBeginQuery"),
-@@ -1576,6 +1635,7 @@ pub unsafe fn vkCmdBeginQuery(commandBuffer: VkCommandBuffer, queryPool: VkQuery
- /// The Vulkan rules of `vkCmdEndQuery`.
- #[inline]
- pub unsafe fn vkCmdEndQuery(commandBuffer: VkCommandBuffer, queryPool: VkQueryPool, query: u32) {
-+    crate::gfx::mem::shadow::trace("vkCmdEndQuery");
-     match unsafe { (*addr_of!(vk)).vkCmdEndQuery } {
-         Some(f) => unsafe { f(commandBuffer, queryPool, query) },
-         None => missing("vkCmdEndQuery"),
