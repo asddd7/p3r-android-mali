@@ -379,8 +379,13 @@ pub fn lat_max(d: u64) {
 /// `as_start`: the asynchronous threads, DM_VK_PSO_ASYNC at most 4 of them.
 #[cfg(all(target_os = "android", not(test)))]
 pub fn as_start() {
-    let mut v = crate::vka_env!("DM_VK_PSO_ASYNC", 0);
+    let requested = crate::vka_env!("DM_VK_PSO_ASYNC", 0);
+    let mali = unsafe { crate::gfx::vka::v() }.driver_id == crate::gfx::vk::VK_DRIVER_ID_ARM_PROPRIETARY;
+    let mut v = if mali { 0 } else { requested };
     v = v.clamp(0, 4);
+    if mali && requested != 0 {
+        pvlog!("Mali system driver: asynchronous pipeline compilation disabled (requested DM_VK_PSO_ASYNC={requested})");
+    }
     for _ in 0..v {
         if spawn(c"vk-psoasync", as_main) {
             AS.threads.fetch_add(1, Relaxed);
