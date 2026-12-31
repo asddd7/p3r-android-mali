@@ -276,7 +276,10 @@ fn phone() -> Probe {
         maps_max: max.into(),
         avail_mb: mem_avail_mb(),
         // SAFETY: the device is up before any pipeline is made.
-        cap: super::gate::cap_default(unsafe { crate::gfx::vka::v() }.driver_id == crate::gfx::vk::VK_DRIVER_ID_MESA_TURNIP),
+        cap: super::gate::cap_default(matches!(
+            unsafe { crate::gfx::vka::v() }.driver_id,
+            crate::gfx::vk::VK_DRIVER_ID_MESA_TURNIP | crate::gfx::vk::VK_DRIVER_ID_ARM_PROPRIETARY
+        )),
     }
 }
 

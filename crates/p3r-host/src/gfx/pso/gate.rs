@@ -54,9 +54,10 @@ pub fn slots(avail_mb: u64, maps: i64, maps_max: i64, cap: i32) -> i32 {
     }
 }
 
-/// `DM_VK_PSO_SLOTS`'s default by driver: one on Turnip, where more lost the device, four elsewhere.
-pub fn cap_default(turnip: bool) -> i32 {
-    if turnip {
+/// `DM_VK_PSO_SLOTS`'s default by driver: one on Turnip and Mali, four elsewhere.
+/// These drivers have shown failures with concurrent pipeline compilation.
+pub fn cap_default(single_compile_driver: bool) -> i32 {
+    if single_compile_driver {
         1
     } else {
         CAP
