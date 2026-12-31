@@ -26,7 +26,11 @@ jobs:
           cp /tmp/rilis/lib/arm64-v8a/{libbloodframe.so,libc++_shared.so} /tmp/bf/jni/arm64-v8a/
           mkdir -p /tmp/bf/assets
           cp -r /tmp/rilis/assets/bloodframe /tmp/bf/assets/
-
+          
+      - name: Paksa driver System (Mali)
+        run: |
+          sed -i 's/add(env, "DM_VK_DRIVER", &d.path);/let _ = (env, d);/' crates/p3r-app/src/settings/table.rs
+          grep -q 'let _ = (env, d);' crates/p3r-app/src/settings/table.rs
       - name: Build
         env:
           P3R_BLOODFRAME: /tmp/bf
