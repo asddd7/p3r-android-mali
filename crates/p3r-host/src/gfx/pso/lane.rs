@@ -142,7 +142,7 @@ impl Gate {
                     p.maps,
                     p.maps_max,
                     p.cap,
-                    if p.cap == 1 { ", 1 on Turnip by default" } else { "" }
+                    if p.cap == 1 { ", 1 on Turnip and Mali by default" } else { "" }
                 );
             }
         }

@@ -350,7 +350,9 @@ fn engine_text(c: &Ctx, v: i64) -> String {
 
 /// Nearest neighbor, bilinear, FSR 1, the game's network, SGSR 1: each one's DM_VK_NDSR.
 const NDSR: [i32; 5] = [3, 1, 2, 0, 4];
-const NDSR_DEFAULT: i32 = 4;
+// Keep the default present path conservative on Mali: SGSR 1 is tuned for Snapdragon, while
+// bilinear avoids its extra full-screen shader pass on system Vulkan drivers with slow submits.
+const NDSR_DEFAULT: i32 = 1;
 
 fn ndsr_mode(s: &Stored) -> usize {
     let valid = |v: &i32| (0..NDSR.len() as i32).contains(v);
@@ -628,7 +630,7 @@ pub fn output_size(screen: (i32, i32), lines: i64) -> Option<(i32, i32)> {
 }
 
 fn output_get(c: &Ctx) -> i64 {
-    own_int(c.s, "output_lines").map(i64::from).filter(|v| OUTPUTS.contains(v)).unwrap_or(0)
+    own_int(c.s, "output_lines").map(i64::from).filter(|v| OUTPUTS.contains(v)).unwrap_or(720)
 }
 
 fn output_env(c: &Ctx, env: &mut Env) {
