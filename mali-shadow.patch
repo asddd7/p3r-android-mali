@@ -286,27 +286,6 @@ index 0000000..921b122
 +        vred!("shadow sync {n}: {} KiB copied of {} MiB, {} ms", done >> 10, all >> 20, t0.elapsed().as_millis());
 +    }
 +}
-diff --git a/crates/p3r-host/src/gfx/pso/parts.rs b/crates/p3r-host/src/gfx/pso/parts.rs
-index 5f96c94..f95c2ff 100644
---- a/crates/p3r-host/src/gfx/pso/parts.rs
-+++ b/crates/p3r-host/src/gfx/pso/parts.rs
-@@ -551,6 +551,16 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
- /// `how`: none is the frame path (counted as the frame's), else where it was made.
- #[cfg(all(target_os = "android", not(test)))]
- pub fn full(state: &mut State, how: Option<&'static str>) -> VkPipeline {
-+    // (vertex, fragment) pairs whose compile crashed the Mali driver: not made, their draws are skipped.
-+    const MALI_CRASH: [(u64, u64); 1] = [(0x86b4_3647_f4ae_97d8, 0x1436_20e0_9849_6225)];
-+    let pair = (shader_key(state.sh[0]), shader_key(state.sh[1]));
-+    if crate::gfx::mem::shadow::on() && MALI_CRASH.contains(&pair) {
-+        static SAID: AtomicUsize = AtomicUsize::new(0);
-+        if SAID.fetch_add(1, Relaxed) == 0 {
-+            pvred!("Mali: pipeline {:016x} {:016x} not made (its compile crashed the driver)", pair.0, pair.1);
-+        }
-+        return VkPipeline::NULL;
-+    }
-     let mut fb_all = VkPipelineCreationFeedback::default();
-     let mut fb_st = [VkPipelineCreationFeedback::default(); 5];
-     let mut fbi = VkPipelineCreationFeedbackCreateInfo {
 diff --git a/crates/p3r-host/src/gfx/tex/bcdecode.rs b/crates/p3r-host/src/gfx/tex/bcdecode.rs
 new file mode 100644
 index 0000000..ca40f2e
