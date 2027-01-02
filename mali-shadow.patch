@@ -707,20 +707,71 @@ index 39a74d1..3aaea58 100644
 --- a/crates/p3r-host/src/gfx/ctl/live.rs
 +++ b/crates/p3r-host/src/gfx/ctl/live.rs
 @@ -491,1 +491,5 @@ pub unsafe extern "C" fn vka_ctl_frame(f: u64) {
-+    if f == 100 && crate::gfx::mem::shadow::on() {
++    if matches!(f, 100 | 400 | 1200 | 2000) && crate::gfx::mem::shadow::on() {
 +        unsafe { dm_gfx_shot_at(1, std::ptr::null()) };
-+        vlog!("Mali diagnostic screenshot queued at frame 100");
++        vlog!("Mali diagnostic screenshot queued at frame {f}");
 +    }
      // SAFETY: the record thread owns the array.
 diff --git a/crates/p3r-host/src/gfx/ctl/shot.rs b/crates/p3r-host/src/gfx/ctl/shot.rs
 index 3ab0742..30ec1fc 100644
 --- a/crates/p3r-host/src/gfx/ctl/shot.rs
 +++ b/crates/p3r-host/src/gfx/ctl/shot.rs
-@@ -267,1 +267,6 @@ fn shot_main(rgb: Vec<u8>, w: usize, h: usize, path: CString, frame: u64) {
+@@ -267,1 +267,57 @@ fn shot_main(rgb: Vec<u8>, w: usize, h: usize, path: CString, frame: u64) {
 +    if crate::gfx::mem::shadow::on() {
-+        let lit = rgb.chunks_exact(3).filter(|p| p.iter().any(|&c| c > 8)).count();
-+        let peak = rgb.iter().copied().max().unwrap_or(0);
-+        vlog!("Mali pixel probe frame {frame}: {lit}/{} pixels above level 8, peak {peak}", w * h);
++        let total = w.saturating_mul(h);
++        let mut lit = 0usize;
++        let mut peak = 0u8;
++        let mut sum = [0u64; 3];
++        for p in rgb.chunks_exact(3) {
++            if p[0] > 8 || p[1] > 8 || p[2] > 8 {
++                lit += 1;
++            }
++            let m = p[0].max(p[1]).max(p[2]);
++            if m > peak {
++                peak = m;
++            }
++            sum[0] += p[0] as u64;
++            sum[1] += p[1] as u64;
++            sum[2] += p[2] as u64;
++        }
++        let d = total.max(1) as u64;
++        vlog!(
++            "Mali pixel probe frame {frame}: {lit}/{total} pixels above level 8, peak {peak}, avg rgb ({},{},{})",
++            sum[0] / d,
++            sum[1] / d,
++            sum[2] / d
++        );
++        if w >= 16 && h >= 8 {
++            const RAMP: &[u8] = b" .:-=+*#%@";
++            for gy in 0..8usize {
++                let mut line = String::with_capacity(16);
++                let y0 = gy * h / 8;
++                let y1 = ((gy + 1) * h / 8).max(y0 + 1).min(h);
++                for gx in 0..16usize {
++                    let x0 = gx * w / 16;
++                    let x1 = ((gx + 1) * w / 16).max(x0 + 1).min(w);
++                    let mut lsum = 0u64;
++                    let mut cnt = 0u64;
++                    let mut y = y0;
++                    while y < y1 {
++                        let mut x = x0;
++                        while x < x1 {
++                            let i = (y * w + x) * 3;
++                            if i + 2 < rgb.len() {
++                                lsum += (rgb[i] as u64 * 299 + rgb[i + 1] as u64 * 587 + rgb[i + 2] as u64 * 114) / 1000;
++                                cnt += 1;
++                            }
++                            x += 4;
++                        }
++                        y += 4;
++                    }
++                    let l = if cnt > 0 { (lsum / cnt) as usize } else { 0 };
++                    let idx = (l * (RAMP.len() - 1) / 255).min(RAMP.len() - 1);
++                    line.push(RAMP[idx] as char);
++                }
++                vlog!("Mali snap f{frame} r{gy}: |{line}|");
++            }
++        }
 +    }
      let flt = png::rows(&rgb, w, h);
 diff --git a/crates/p3r-host/src/gfx/tex/bcdecode.rs b/crates/p3r-host/src/gfx/tex/bcdecode.rs
