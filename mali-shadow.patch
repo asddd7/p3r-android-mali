@@ -686,28 +686,34 @@ diff --git a/crates/p3r-host/src/gfx/pso/parts.rs b/crates/p3r-host/src/gfx/pso/
 index 5f96c94..7b4e7d2 100644
 --- a/crates/p3r-host/src/gfx/pso/parts.rs
 +++ b/crates/p3r-host/src/gfx/pso/parts.rs
-@@ -551,4 +551,24 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
+@@ -551,4 +551,30 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
  /// `how`: none is the frame path (counted as the frame's), else where it was made.
  #[cfg(all(target_os = "android", not(test)))]
  pub fn full(state: &mut State, how: Option<&'static str>) -> VkPipeline {
-+    // These Mali shader pairs segfault inside libGLES_mali during pipeline creation.
++    // Mali's shader compiler segfaults inside libGLES_mali on ct=0 (no color attachment) pipelines
++    // as well as vertex-only pipelines and specific known shader pairs.
 +    let pair = (shader_key(state.sh[0]), shader_key(state.sh[1]));
 +    let gs = shader_key(state.sh[2]);
++    let ct = state.ri.colorAttachmentCount;
 +    let on_mali = crate::gfx::mem::shadow::on();
 +    let skip_known = pair == (0x86b4_3647_f4ae_97d8, 0x1436_20e0_9849_6225)
 +        || pair == (0x8e8a_7dda_f355_f74f, 0xadaa_2066_e865_0e2b);
 +    let skip_vs_only = pair.1 == 0;
-+    if on_mali && (skip_known || skip_vs_only) {
++    let skip_no_color = ct == 0;
++    if on_mali && (skip_known || skip_vs_only || skip_no_color) {
 +        static SAID: AtomicUsize = AtomicUsize::new(0);
 +        if SAID.fetch_add(1, Relaxed) < 16 {
-+            pvred!("Mali: skipping crashing pipeline {:016x}/{:016x} gs={gs:016x}", pair.0, pair.1);
++            pvred!(
++                "Mali: skipping crashing pipeline {:016x}/{:016x} gs={gs:016x} ct={ct}",
++                pair.0, pair.1
++            );
 +        }
 +        return VkPipeline::NULL;
 +    }
 +    if on_mali {
 +        pvlog!(
-+            "Mali pre-compile: vs={:016x} fs={:016x} gs={gs:016x} ns={} ct={} topo={} flags=0x{:x}",
-+            pair.0, pair.1, state.ns, state.ri.colorAttachmentCount, state.ia.topology, state.ci.flags
++            "Mali pre-compile: vs={:016x} fs={:016x} gs={gs:016x} ns={} ct={ct} topo={} flags=0x{:x}",
++            pair.0, pair.1, state.ns, state.ia.topology, state.ci.flags
 +        );
 +    }
      let mut fb_all = VkPipelineCreationFeedback::default();
