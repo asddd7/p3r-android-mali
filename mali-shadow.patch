@@ -575,7 +575,7 @@ index 806427d..23d24ca 100644
      match unsafe { (*addr_of!(vk)).vkDestroyImage } {
          Some(f) => unsafe { f(device, image, pAllocator) },
          None => missing("vkDestroyImage"),
-@@ -865,6 +869,15 @@ pub unsafe fn vkCmdFillBuffer(commandBuffer: VkCommandBuffer, dstBuffer: VkBuffe
+@@ -865,6 +869,18 @@ pub unsafe fn vkCmdFillBuffer(commandBuffer: VkCommandBuffer, dstBuffer: VkBuffe
  /// The Vulkan rules of `vkCmdCopyBufferToImage`.
  #[inline]
  pub unsafe fn vkCmdCopyBufferToImage(commandBuffer: VkCommandBuffer, srcBuffer: VkBuffer, dstImage: VkImage, dstImageLayout: VkImageLayout, regionCount: u32, pRegions: *const VkBufferImageCopy) {
@@ -583,7 +583,10 @@ index 806427d..23d24ca 100644
 +        if let Some(bc) = crate::gfx::tex::bcdecode::of(dstImage.0) {
 +            // SAFETY: the caller's array of `regionCount` regions.
 +            for r in unsafe { std::slice::from_raw_parts(pRegions, regionCount as usize) } {
-+                crate::gfx::tex::bcdecode::copy_from_guest(commandBuffer, srcBuffer, dstImage, bc, r);
++                if !crate::gfx::tex::bcdecode::copy_from_guest(commandBuffer, srcBuffer, dstImage, bc, r) {
++                    crate::vred_once!("Mali BC upload failed: source buffer {} offset {} format {} extent {}x{}x{} layers {}", srcBuffer.0, r.bufferOffset, bc, r.imageExtent.width, r.imageExtent.height, r.imageExtent.depth, r.imageSubresource.layerCount);
++                }
++            }
 +            }
 +            return;
 +        }
@@ -591,7 +594,7 @@ index 806427d..23d24ca 100644
      match unsafe { (*addr_of!(vk)).vkCmdCopyBufferToImage } {
          Some(f) => unsafe { f(commandBuffer, srcBuffer, dstImage, dstImageLayout, regionCount, pRegions) },
          None => missing("vkCmdCopyBufferToImage"),
-@@ -874,6 +887,9 @@ pub unsafe fn vkCmdCopyBufferToImage(commandBuffer: VkCommandBuffer, srcBuffer:
+@@ -874,6 +890,9 @@ pub unsafe fn vkCmdCopyBufferToImage(commandBuffer: VkCommandBuffer, srcBuffer:
  /// The Vulkan rules of `vkCmdCopyImageToBuffer`.
  #[inline]
  pub unsafe fn vkCmdCopyImageToBuffer(commandBuffer: VkCommandBuffer, srcImage: VkImage, srcImageLayout: VkImageLayout, dstBuffer: VkBuffer, regionCount: u32, pRegions: *const VkBufferImageCopy) {
