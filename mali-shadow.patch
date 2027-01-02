@@ -686,20 +686,29 @@ diff --git a/crates/p3r-host/src/gfx/pso/parts.rs b/crates/p3r-host/src/gfx/pso/
 index 5f96c94..7b4e7d2 100644
 --- a/crates/p3r-host/src/gfx/pso/parts.rs
 +++ b/crates/p3r-host/src/gfx/pso/parts.rs
-@@ -551,4 +551,15 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
+@@ -551,4 +551,24 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
  /// `how`: none is the frame path (counted as the frame's), else where it was made.
  #[cfg(all(target_os = "android", not(test)))]
  pub fn full(state: &mut State, how: Option<&'static str>) -> VkPipeline {
 +    // These Mali shader pairs segfault inside libGLES_mali during pipeline creation.
 +    let pair = (shader_key(state.sh[0]), shader_key(state.sh[1]));
-+    let skip_logo = pair == (0x86b4_3647_f4ae_97d8, 0x1436_20e0_9849_6225);
++    let gs = shader_key(state.sh[2]);
++    let on_mali = crate::gfx::mem::shadow::on();
++    let skip_known = pair == (0x86b4_3647_f4ae_97d8, 0x1436_20e0_9849_6225)
++        || pair == (0x8e8a_7dda_f355_f74f, 0xadaa_2066_e865_0e2b);
 +    let skip_vs_only = pair.1 == 0;
-+    if crate::gfx::mem::shadow::on() && (skip_logo || skip_vs_only) {
++    if on_mali && (skip_known || skip_vs_only) {
 +        static SAID: AtomicUsize = AtomicUsize::new(0);
-+        if SAID.fetch_add(1, Relaxed) < 8 {
-+            pvred!("Mali: skipping crashing pipeline {:016x}/{:016x}", pair.0, pair.1);
++        if SAID.fetch_add(1, Relaxed) < 16 {
++            pvred!("Mali: skipping crashing pipeline {:016x}/{:016x} gs={gs:016x}", pair.0, pair.1);
 +        }
 +        return VkPipeline::NULL;
++    }
++    if on_mali {
++        pvlog!(
++            "Mali pre-compile: vs={:016x} fs={:016x} gs={gs:016x} ns={} ct={} topo={} flags=0x{:x}",
++            pair.0, pair.1, state.ns, state.ri.colorAttachmentCount, state.ia.topology, state.ci.flags
++        );
 +    }
      let mut fb_all = VkPipelineCreationFeedback::default();
 diff --git a/crates/p3r-host/src/gfx/ctl/live.rs b/crates/p3r-host/src/gfx/ctl/live.rs
