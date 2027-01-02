@@ -153,7 +153,7 @@ new file mode 100644
 index 0000000..f4e9b73
 --- /dev/null
 +++ b/crates/p3r-host/src/gfx/mem/shadow.rs
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,485 @@
 +//! Experimental: GPUs with neither placed maps nor a mappable exported fd (Mali).
 +//! A pool's buffer is its own mapped memory; guest pages are write-protected (`PROT_READ`) and
 +//! copied to shadow memory before queue submits only when dirtied by a write fault or pre-write.
@@ -172,6 +172,7 @@ index 0000000..f4e9b73
 +const STATE_NONE: u8 = 0;
 +const STATE_PROT: u8 = 1;
 +const STATE_BUSY: u8 = 2;
++const STATE_OPEN: u8 = 3;
 +
 +static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
 +static SLOT_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -314,7 +315,7 @@ index 0000000..f4e9b73
 +        let p1 = ((hi - s.lo) / s.page).min(s.npages - 1);
 +        for idx in p0..=p1 {
 +            s.set_dirty(idx);
-+            s.state[idx].store(STATE_NONE, Ordering::Release);
++            s.state[idx].store(STATE_OPEN, Ordering::Release);
 +        }
 +    }
 +}
@@ -352,7 +353,7 @@ index 0000000..f4e9b73
 +                    let ok = unsafe { libc::mprotect(pa as *mut libc::c_void, s.page, libc::PROT_READ | libc::PROT_WRITE) } == 0;
 +                    if ok {
 +                        s.set_dirty(idx);
-+                        st.store(STATE_NONE, Ordering::Release);
++                        st.store(STATE_OPEN, Ordering::Release);
 +                        handled = true;
 +                    } else {
 +                        MP_FAILS.fetch_add(1, Ordering::Relaxed);
@@ -362,10 +363,14 @@ index 0000000..f4e9b73
 +                }
 +                Err(STATE_BUSY) => {
 +                    std::hint::spin_loop();
-+                    if st.load(Ordering::Acquire) == STATE_NONE {
++                    if st.load(Ordering::Acquire) == STATE_OPEN {
 +                        handled = true;
 +                        break;
 +                    }
++                }
++                Err(STATE_OPEN) => {
++                    handled = true;
++                    break;
 +                }
 +                Err(_) => break,
 +            }
@@ -407,7 +412,7 @@ index 0000000..f4e9b73
 +                        let ok = unsafe { libc::mprotect(pa as *mut libc::c_void, s.page, libc::PROT_READ | libc::PROT_WRITE) } == 0;
 +                        if ok {
 +                            s.set_dirty(idx);
-+                            st.store(STATE_NONE, Ordering::Release);
++                            st.store(STATE_OPEN, Ordering::Release);
 +                        } else {
 +                            MP_FAILS.fetch_add(1, Ordering::Relaxed);
 +                            st.store(STATE_PROT, Ordering::Release);
@@ -426,7 +431,9 @@ index 0000000..f4e9b73
 +    let mut took_start: Option<usize> = None;
 +    for idx in start..=end {
 +        let took = if idx < end {
-+            s.state[idx].compare_exchange(STATE_NONE, STATE_BUSY, Ordering::SeqCst, Ordering::SeqCst).is_ok()
++            let cur = s.state[idx].load(Ordering::Acquire);
++            (cur == STATE_NONE || cur == STATE_OPEN)
++                && s.state[idx].compare_exchange(cur, STATE_BUSY, Ordering::SeqCst, Ordering::SeqCst).is_ok()
 +        } else {
 +            false
 +        };
