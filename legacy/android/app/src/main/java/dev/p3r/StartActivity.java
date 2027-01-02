@@ -303,6 +303,8 @@ public final class StartActivity extends Activity {
     }
 
     private void go() {
+        File[] oldShots = Folders.root(this).listFiles(f -> f.isFile() && f.getName().startsWith("ctl-shot-") && f.getName().endsWith(".png"));
+        if (oldShots != null) for (File shot : oldShots) shot.delete();
         busy = false;
         ready();
     }

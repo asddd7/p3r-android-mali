@@ -12,20 +12,41 @@ import android.provider.OpenableColumns;
 
 import java.io.File;
 import java.io.FileNotFoundException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 
 /** Gives the app a player shares a log to read access to that one log file. */
 public final class LogProvider extends ContentProvider {
     static Intent share(Context c, File log) {
         Uri uri = new Uri.Builder().scheme("content").authority(c.getPackageName() + ".logs").appendPath(log.getName()).build();
-        Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_STREAM, uri)
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        send.setClipData(android.content.ClipData.newRawUri(log.getName(), uri));
-        return Intent.createChooser(send, "Share log");
+        File[] shots = Folders.root(c).listFiles(f -> f.isFile() && f.getName().startsWith("ctl-shot-") && f.getName().endsWith(".png"));
+        File shot = shots == null ? null : Arrays.stream(shots).max(Comparator.comparingLong(File::lastModified)).orElse(null);
+        Intent send;
+        android.content.ClipData clip = android.content.ClipData.newRawUri(log.getName(), uri);
+        if (shot != null) {
+            Uri shotUri = new Uri.Builder().scheme("content").authority(c.getPackageName() + ".logs").appendPath(shot.getName()).build();
+            ArrayList<Uri> streams = new ArrayList<>();
+            streams.add(uri);
+            streams.add(shotUri);
+            send = new Intent(Intent.ACTION_SEND_MULTIPLE).setType("*/*").putParcelableArrayListExtra(Intent.EXTRA_STREAM, streams)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            clip.addItem(new android.content.ClipData.Item(shotUri));
+        } else {
+            send = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_STREAM, uri)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        }
+        send.setClipData(clip);
+        return Intent.createChooser(send, shot == null ? "Share log" : "Share log and screenshot");
     }
 
     private File file(Uri uri) throws FileNotFoundException {
         String name = uri.getLastPathSegment();
-        File f = name == null || name.contains("/") || !name.endsWith(".log") ? null : new File(Folders.logs(getContext()), name);
+        File f = null;
+        if (name != null && !name.contains("/")) {
+            if (name.endsWith(".log")) f = new File(Folders.logs(getContext()), name);
+            else if (name.startsWith("ctl-shot-") && name.endsWith(".png")) f = new File(Folders.root(getContext()), name);
+        }
         if (f == null || !f.isFile()) throw new FileNotFoundException(String.valueOf(uri));
         return f;
     }
@@ -55,7 +76,8 @@ public final class LogProvider extends ContentProvider {
 
     @Override
     public String getType(Uri uri) {
-        return "text/plain";
+        String name = uri.getLastPathSegment();
+        return name != null && name.startsWith("ctl-shot-") && name.endsWith(".png") ? "image/png" : "text/plain";
     }
 
     @Override
