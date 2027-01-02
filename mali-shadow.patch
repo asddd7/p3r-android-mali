@@ -686,7 +686,7 @@ diff --git a/crates/p3r-host/src/gfx/pso/parts.rs b/crates/p3r-host/src/gfx/pso/
 index 5f96c94..7b4e7d2 100644
 --- a/crates/p3r-host/src/gfx/pso/parts.rs
 +++ b/crates/p3r-host/src/gfx/pso/parts.rs
-@@ -551,4 +551,38 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
+@@ -551,4 +551,36 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
  /// `how`: none is the frame path (counted as the frame's), else where it was made.
  #[cfg(all(target_os = "android", not(test)))]
  pub fn full(state: &mut State, how: Option<&'static str>) -> VkPipeline {
@@ -698,14 +698,12 @@ index 5f96c94..7b4e7d2 100644
 +    let on_mali = crate::gfx::mem::shadow::on();
 +    let skip_known = pair == (0x86b4_3647_f4ae_97d8, 0x1436_20e0_9849_6225)
 +        || pair == (0x8e8a_7dda_f355_f74f, 0xadaa_2066_e865_0e2b)
-+        // This pair was the next one to segfault in libGLES_mali after the initial title pipeline was skipped.
-+        || pair == (0x87ab_171b_bed7_e7c0, 0x37ae_39a9_2967_a8d3)
 +        // The next Mali crash was this MoonAge master/material pipeline (ct=6).
 +        || pair == (0x07cd_d66e_2e1c_ba3c, 0xf700_a3c6_be77_3cba)
 +        // The next observed crash was Mannequin Body with F103_101_Ufocatch04 (ct=6).
 +        || pair == (0xa65f_40f7_1c69_3134, 0x53fd_b9a3_c67e_b5e8)
-+        // The same Mannequin Body vertex shader then crashed with F102_102_Table03 (ct=6).
-+        || pair == (0x87ab_171b_bed7_e7c0, 0x68bf_d047_ab32_de18);
++        // Three crashes used this Mannequin Body vertex shader with different pixel shaders (ct=6).
++        || (pair.0 == 0x87ab_171b_bed7_e7c0 && ct == 6);
 +    let skip_vs_only = pair.1 == 0;
 +    let skip_no_color = ct == 0;
 +    if on_mali && (skip_known || skip_vs_only || skip_no_color) {
