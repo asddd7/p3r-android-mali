@@ -33,7 +33,9 @@ jobs:
           grep -q 'let _ = (env, d);' crates/p3r-app/src/settings/table.rs
 
       - name: Patch shadow memory (Mali)
-        run: git apply mali-shadow.patch
+        run: |
+          echo >> mali-shadow.patch
+          git apply mali-shadow.patch
 
       - name: Build
         env:
