@@ -150,16 +150,16 @@ index 922c8c2..2525e2a 100644
  /// The game makes a pool of `[mem, mem + size)`.
 diff --git a/crates/p3r-host/src/gfx/mem/shadow.rs b/crates/p3r-host/src/gfx/mem/shadow.rs
 new file mode 100644
-index 0000000..921b122
+index 0000000..f3e9b72
 --- /dev/null
 +++ b/crates/p3r-host/src/gfx/mem/shadow.rs
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,234 @@
 +//! Experimental: GPUs with neither placed maps nor a mappable exported fd (Mali).
 +//! A pool's buffer is its own mapped memory; the guest's pages are copied into it before every
 +//! queue submit, page by page, only where they changed. Nothing is copied back from the GPU.
 +
-+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-+use std::sync::{Mutex, PoisonError};
++use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 +
 +use crate::gfx::vka;
 +use crate::{vlog, vred};
@@ -177,10 +177,24 @@ index 0000000..921b122
 +
 +static MAPS: Mutex<Vec<Map>> = Mutex::new(Vec::new());
 +
++thread_local! {
++    static SKIP_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
 +pub fn on() -> bool {
 +    // SAFETY: the device's table is filled before anything asks.
 +    let d = unsafe { vka::v() };
 +    d.placed == 0 && d.fd_alias == 0
++}
++
++/// Runs `f` without syncing guest pools to shadow memory (used by `vk-present`).
++pub fn without_sync<R>(f: impl FnOnce() -> R) -> R {
++    SKIP_SYNC.with(|s| {
++        let prev = s.replace(true);
++        let r = f();
++        s.set(prev);
++        r
++    })
 +}
 +
 +fn hash(p: &[u8]) -> u64 {
@@ -254,8 +268,92 @@ index 0000000..921b122
 +    read(lo + off, to)
 +}
 +
++struct Job {
++    gen: u64,
++    maps_ptr: usize,
++    maps_len: usize,
++}
++
++struct Pool {
++    state: Mutex<Job>,
++    next: AtomicUsize,
++    total: AtomicU64,
++    remaining: AtomicUsize,
++    workers: usize,
++    wake_workers: Condvar,
++    wake_caller: Condvar,
++}
++
++const WORKERS: usize = 3;
++
++fn pool() -> &'static Pool {
++    static POOL: OnceLock<Pool> = OnceLock::new();
++    POOL.get_or_init(|| {
++        let p: &'static Pool = Box::leak(Box::new(Pool {
++            state: Mutex::new(Job { gen: 0, maps_ptr: 0, maps_len: 0 }),
++            next: AtomicUsize::new(0),
++            total: AtomicU64::new(0),
++            remaining: AtomicUsize::new(0),
++            workers: WORKERS,
++            wake_workers: Condvar::new(),
++            wake_caller: Condvar::new(),
++        }));
++        let mut spawned = 0usize;
++        for _ in 0..WORKERS {
++            let ok = std::thread::Builder::new().name("shadow-sync".into()).spawn(move || {
++                let mut seen_gen = 0u64;
++                let mut buf = vec![0u8; CHUNK];
++                loop {
++                    let (ptr, len) = {
++                        let mut g = p.state.lock().unwrap_or_else(PoisonError::into_inner);
++                        while g.gen == seen_gen {
++                            g = p.wake_workers.wait(g).unwrap_or_else(PoisonError::into_inner);
++                        }
++                        seen_gen = g.gen;
++                        (g.maps_ptr, g.maps_len)
++                    };
++                    work_on(p, ptr, len, &mut buf);
++                    finish_one(p);
++                }
++            });
++            if ok.is_ok() {
++                spawned += 1;
++            }
++        }
++        if spawned < WORKERS {
++            // SAFETY: only this `get_or_init` closure has access before returning.
++            let p_mut = p as *const Pool as *mut Pool;
++            unsafe { (*p_mut).workers = spawned };
++        }
++        p
++    })
++}
++
++fn work_on(p: &Pool, maps_ptr: usize, maps_len: usize, buf: &mut [u8]) {
++    loop {
++        let idx = p.next.fetch_add(1, Ordering::Relaxed);
++        if idx >= maps_len {
++            break;
++        }
++        // SAFETY: each worker takes a unique `idx < maps_len` while `MAPS` is locked.
++        let m = unsafe { &mut *(maps_ptr as *mut Map).add(idx) };
++        let copied = copy(m, buf);
++        p.total.fetch_add(copied, Ordering::Relaxed);
++    }
++}
++
++fn finish_one(p: &Pool) {
++    if p.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
++        let _g = p.state.lock().unwrap_or_else(PoisonError::into_inner);
++        p.wake_caller.notify_one();
++    }
++}
++
 +/// Before a submit.
 +pub fn sync() {
++    if SKIP_SYNC.with(std::cell::Cell::get) {
++        return;
++    }
 +    static N: AtomicU64 = AtomicU64::new(0);
 +    let mut g = MAPS.lock().unwrap_or_else(PoisonError::into_inner);
 +    if g.is_empty() {
@@ -263,29 +361,46 @@ index 0000000..921b122
 +    }
 +    let t0 = std::time::Instant::now();
 +    let all: u64 = g.iter().map(|m| m.hi - m.lo).sum();
-+    // Hashing hundreds of MiB is most of a frame on one core: the pools are shared out.
-+    let next = Mutex::new(g.iter_mut());
-+    let total = AtomicU64::new(0);
-+    let work = || {
++    let maps_len = g.len();
++    let maps_ptr = g.as_mut_ptr() as usize;
++    let p = pool();
++    let done = {
++        let mut job = p.state.lock().unwrap_or_else(PoisonError::into_inner);
++        p.next.store(0, Ordering::Relaxed);
++        p.total.store(0, Ordering::Relaxed);
++        p.remaining.store(p.workers + 1, Ordering::Release);
++        job.maps_ptr = maps_ptr;
++        job.maps_len = maps_len;
++        job.gen = job.gen.wrapping_add(1);
++        p.wake_workers.notify_all();
++        drop(job);
 +        let mut buf = vec![0u8; CHUNK];
-+        loop {
-+            let m = next.lock().unwrap_or_else(PoisonError::into_inner).next();
-+            let Some(m) = m else { break };
-+            total.fetch_add(copy(m, &mut buf), Relaxed);
++        work_on(p, maps_ptr, maps_len, &mut buf);
++        finish_one(p);
++        let mut job = p.state.lock().unwrap_or_else(PoisonError::into_inner);
++        while p.remaining.load(Ordering::Acquire) != 0 {
++            job = p.wake_caller.wait(job).unwrap_or_else(PoisonError::into_inner);
 +        }
++        p.total.load(Ordering::Relaxed)
 +    };
-+    std::thread::scope(|s| {
-+        for _ in 0..3 {
-+            s.spawn(&work);
-+        }
-+        work();
-+    });
-+    let done = total.load(Relaxed);
-+    let n = N.fetch_add(1, Relaxed);
++    let n = N.fetch_add(1, Ordering::Relaxed);
 +    if n < 8 || n % 64 == 0 {
 +        vred!("shadow sync {n}: {} KiB copied of {} MiB, {} ms", done >> 10, all >> 20, t0.elapsed().as_millis());
 +    }
 +}
+diff --git a/crates/p3r-host/src/gfx/present/live.rs b/crates/p3r-host/src/gfx/present/live.rs
+index 0000000..1111111 100644
+--- a/crates/p3r-host/src/gfx/present/live.rs
++++ b/crates/p3r-host/src/gfx/present/live.rs
+@@ -730,7 +730,7 @@
+             unsafe { vka::vkCmdBlitImage(cb, src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, blit, filter) };
+         }
+         fn queue_submit(&mut self, si: &VkSubmitInfo, fence: VkFence) -> VkResult {
+-            unsafe { vka::vkQueueSubmit(v().q, 1, si, fence) }
++            crate::gfx::mem::shadow::without_sync(|| unsafe { vka::vkQueueSubmit(v().q, 1, si, fence) })
+         }
+         fn queue_present(&mut self, pi: &VkPresentInfoKHR) -> VkResult {
+             unsafe { vka::vkQueuePresentKHR(v().q, pi) }
 diff --git a/crates/p3r-host/src/gfx/pso/parts.rs b/crates/p3r-host/src/gfx/pso/parts.rs
 index 5f96c94..7b4e7d1 100644
 --- a/crates/p3r-host/src/gfx/pso/parts.rs
