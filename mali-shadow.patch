@@ -150,35 +150,119 @@ index 922c8c2..2525e2a 100644
  /// The game makes a pool of `[mem, mem + size)`.
 diff --git a/crates/p3r-host/src/gfx/mem/shadow.rs b/crates/p3r-host/src/gfx/mem/shadow.rs
 new file mode 100644
-index 0000000..f3e9b72
+index 0000000..f4e9b73
 --- /dev/null
 +++ b/crates/p3r-host/src/gfx/mem/shadow.rs
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,478 @@
 +//! Experimental: GPUs with neither placed maps nor a mappable exported fd (Mali).
-+//! A pool's buffer is its own mapped memory; the guest's pages are copied into it before every
-+//! queue submit, page by page, only where they changed. Nothing is copied back from the GPU.
++//! A pool's buffer is its own mapped memory; guest pages are write-protected (`PROT_READ`) and
++//! copied to shadow memory before queue submits only when dirtied by a write fault or pre-write.
++//! Nothing is copied back from the GPU.
 +
-+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
++use std::ffi::c_int;
++use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
++use std::sync::{Mutex, Once, OnceLock, PoisonError};
 +
 +use crate::gfx::vka;
 +use crate::{vlog, vred};
 +
-+const PAGE: usize = 4096;
-+const CHUNK: usize = 16 * PAGE;
++const MAX_MAPS: usize = 1024;
++const CHUNK_PAGES: usize = 16;
 +
-+struct Map {
-+    buf: u64,
-+    lo: u64,
-+    hi: u64,
-+    to: usize,
-+    seen: Vec<u64>,
-+}
++const STATE_NONE: u8 = 0;
++const STATE_PROT: u8 = 1;
++const STATE_BUSY: u8 = 2;
 +
-+static MAPS: Mutex<Vec<Map>> = Mutex::new(Vec::new());
++static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
++static SLOT_COUNT: AtomicUsize = AtomicUsize::new(0);
++static SLOTS: [AtomicPtr<Slot>; MAX_MAPS] = [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_MAPS];
++static MP_FAILS: AtomicU64 = AtomicU64::new(0);
++static ENTRIES: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 +
 +thread_local! {
 +    static SKIP_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++struct Slot {
++    lo: usize,
++    hi: usize,
++    to: usize,
++    page: usize,
++    npages: usize,
++    live: AtomicBool,
++    state: Box<[AtomicU8]>,
++    dirty: Box<[AtomicU64]>,
++}
++
++struct Entry {
++    buf: u64,
++    lo: u64,
++    hi: u64,
++    slot: *mut Slot,
++}
++
++// SAFETY: `Slot` allocations are leaked (never freed) and synchronized via atomics / `ENTRIES`.
++unsafe impl Send for Entry {}
++
++impl Slot {
++    fn set_dirty(&self, idx: usize) {
++        let w = idx / 64;
++        let b = idx % 64;
++        if let Some(word) = self.dirty.get(w) {
++            word.fetch_or(1u64 << b, Ordering::Release);
++        }
++    }
++}
++
++fn page_size() -> usize {
++    *PAGE_SIZE.get_or_init(|| {
++        // SAFETY: sysconf is always safe to call.
++        let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
++        if n >= 4096 && (n as usize).is_power_of_two() { n as usize } else { 4096 }
++    })
++}
++
++fn errno_ptr() -> *mut c_int {
++    // SAFETY: returns this thread's errno; async-signal-safe.
++    #[cfg(target_os = "android")]
++    return unsafe { libc::__errno() };
++    // SAFETY: as above.
++    #[cfg(not(target_os = "android"))]
++    return unsafe { libc::__error() };
++}
++
++#[cfg(target_os = "android")]
++mod hooks {
++    use std::ffi::{c_int, c_void};
++
++    unsafe extern "C" {
++        fn dm_fault_hook_register(f: unsafe extern "C" fn(*mut c_void, c_int, *mut c_void) -> c_int);
++        fn dm_guest_write_prep_register(f: unsafe extern "C" fn(*mut c_void, usize));
++    }
++
++    unsafe extern "C" fn fault_hook(addr: *mut c_void, is_write: c_int, _uc: *mut c_void) -> c_int {
++        c_int::from(super::on_fault(addr as usize, is_write != 0))
++    }
++
++    unsafe extern "C" fn write_prep_hook(addr: *mut c_void, len: usize) {
++        super::prepare_write(addr as usize, len);
++    }
++
++    pub fn start() {
++        static ONCE: super::Once = super::Once::new();
++        ONCE.call_once(|| {
++            // SAFETY: registered once; hooks live for the lifetime of the process.
++            unsafe {
++                dm_fault_hook_register(fault_hook);
++                dm_guest_write_prep_register(write_prep_hook);
++            }
++        });
++    }
++}
++
++#[cfg(not(target_os = "android"))]
++mod hooks {
++    pub fn start() {}
 +}
 +
 +pub fn on() -> bool {
@@ -197,15 +281,6 @@ index 0000000..f3e9b72
 +    })
 +}
 +
-+fn hash(p: &[u8]) -> u64 {
-+    let mut h = 0x9e37_79b9_7f4a_7c15u64;
-+    for w in p.chunks_exact(8) {
-+        let v = u64::from_ne_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
-+        h = (h.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
-+    }
-+    h | 1 // 0 means "never copied"
-+}
-+
 +/// Guest bytes without a fault: an unreadable range answers false.
 +fn read(from: u64, to: &mut [u8]) -> bool {
 +    let local = libc::iovec { iov_base: to.as_mut_ptr().cast(), iov_len: to.len() };
@@ -215,179 +290,378 @@ index 0000000..f3e9b72
 +    n == to.len() as isize
 +}
 +
-+/// Copies the changed pages of one map, the bytes copied.
-+fn copy(m: &mut Map, buf: &mut [u8]) -> u64 {
-+    let mut done = 0u64;
-+    let mut off = 0usize;
-+    let len = (m.hi - m.lo) as usize;
-+    while off < len {
-+        let n = CHUNK.min(len - off);
-+        let whole = read(m.lo + off as u64, &mut buf[..n]);
-+        for k in (0..n).step_by(PAGE) {
-+            let page = &mut buf[k..k + PAGE];
-+            if !whole && !read(m.lo + (off + k) as u64, page) {
-+                continue;
-+            }
-+            let h = hash(page);
-+            let i = (off + k) / PAGE;
-+            if m.seen[i] != h {
-+                // SAFETY: the mapping holds `len` bytes and the page lies in it.
-+                unsafe { std::ptr::copy_nonoverlapping(page.as_ptr(), (m.to + off + k) as *mut u8, PAGE) };
-+                m.seen[i] = h;
-+                done += PAGE as u64;
++/// Called by `dirty.rs` whenever it makes `[addr, addr + len)` writable.
++/// Async-signal-safe: lock-free atomics only.
++pub fn note_dirty(addr: usize, len: usize) {
++    if len == 0 || !on() {
++        return;
++    }
++    let end = addr.saturating_add(len);
++    let n = SLOT_COUNT.load(Ordering::Acquire);
++    for sp in &SLOTS[..n] {
++        let p = sp.load(Ordering::Acquire);
++        if p.is_null() {
++            continue;
++        }
++        // SAFETY: slots are never freed once published in `SLOTS`.
++        let s = unsafe { &*p };
++        if !s.live.load(Ordering::Acquire) || end <= s.lo || addr >= s.hi {
++            continue;
++        }
++        let lo = addr.max(s.lo);
++        let hi = end.min(s.hi) - 1;
++        let p0 = (lo - s.lo) / s.page;
++        let p1 = ((hi - s.lo) / s.page).min(s.npages - 1);
++        for idx in p0..=p1 {
++            s.set_dirty(idx);
++            s.state[idx].store(STATE_NONE, Ordering::Release);
++        }
++    }
++}
++
++/// Handles a write fault on a shadow-protected page. Async-signal-safe: lock-free + `mprotect` only.
++pub fn on_fault(addr: usize, is_write: bool) -> bool {
++    if !is_write || !on() {
++        return false;
++    }
++    let ep = errno_ptr();
++    // SAFETY: this thread's errno.
++    let saved = unsafe { *ep };
++    let mut handled = false;
++    let n = SLOT_COUNT.load(Ordering::Acquire);
++    for sp in &SLOTS[..n] {
++        let p = sp.load(Ordering::Acquire);
++        if p.is_null() {
++            continue;
++        }
++        // SAFETY: slots are never freed once published in `SLOTS`.
++        let s = unsafe { &*p };
++        if !s.live.load(Ordering::Acquire) || addr < s.lo || addr >= s.hi {
++            continue;
++        }
++        let idx = (addr - s.lo) / s.page;
++        if idx >= s.npages {
++            continue;
++        }
++        let st = &s.state[idx];
++        loop {
++            match st.compare_exchange(STATE_PROT, STATE_BUSY, Ordering::SeqCst, Ordering::SeqCst) {
++                Ok(_) => {
++                    let pa = s.lo + idx * s.page;
++                    // SAFETY: `pa..pa+s.page` lies within the registered guest pool.
++                    let ok = unsafe { libc::mprotect(pa as *mut libc::c_void, s.page, libc::PROT_READ | libc::PROT_WRITE) } == 0;
++                    if ok {
++                        s.set_dirty(idx);
++                        st.store(STATE_NONE, Ordering::Release);
++                        handled = true;
++                    } else {
++                        MP_FAILS.fetch_add(1, Ordering::Relaxed);
++                        st.store(STATE_PROT, Ordering::Release);
++                    }
++                    break;
++                }
++                Err(STATE_BUSY) => {
++                    std::hint::spin_loop();
++                    if st.load(Ordering::Acquire) == STATE_NONE {
++                        handled = true;
++                        break;
++                    }
++                }
++                Err(_) => break,
 +            }
 +        }
-+        off += n;
 +    }
-+    done
++    // SAFETY: restore caller's errno.
++    unsafe { *ep = saved };
++    handled
++}
++
++/// Before a syscall writes into `[addr, addr + len)`: release any shadow-protected pages.
++pub fn prepare_write(addr: usize, len: usize) {
++    if len == 0 || !on() {
++        return;
++    }
++    let end = addr.saturating_add(len);
++    let n = SLOT_COUNT.load(Ordering::Acquire);
++    for sp in &SLOTS[..n] {
++        let p = sp.load(Ordering::Acquire);
++        if p.is_null() {
++            continue;
++        }
++        // SAFETY: slots are never freed once published in `SLOTS`.
++        let s = unsafe { &*p };
++        if !s.live.load(Ordering::Acquire) || end <= s.lo || addr >= s.hi {
++            continue;
++        }
++        let lo = addr.max(s.lo);
++        let hi = end.min(s.hi) - 1;
++        let p0 = (lo - s.lo) / s.page;
++        let p1 = ((hi - s.lo) / s.page).min(s.npages - 1);
++        for idx in p0..=p1 {
++            let st = &s.state[idx];
++            loop {
++                match st.compare_exchange(STATE_PROT, STATE_BUSY, Ordering::SeqCst, Ordering::SeqCst) {
++                    Ok(_) => {
++                        let pa = s.lo + idx * s.page;
++                        // SAFETY: `pa..pa+s.page` lies within the registered guest pool.
++                        let ok = unsafe { libc::mprotect(pa as *mut libc::c_void, s.page, libc::PROT_READ | libc::PROT_WRITE) } == 0;
++                        if ok {
++                            s.set_dirty(idx);
++                            st.store(STATE_NONE, Ordering::Release);
++                        } else {
++                            MP_FAILS.fetch_add(1, Ordering::Relaxed);
++                            st.store(STATE_PROT, Ordering::Release);
++                        }
++                        break;
++                    }
++                    Err(STATE_BUSY) => std::hint::spin_loop(),
++                    Err(_) => break,
++                }
++            }
++        }
++    }
++}
++
++fn protect_run(s: &Slot, start: usize, end: usize) {
++    let mut took_start: Option<usize> = None;
++    for idx in start..=end {
++        let took = if idx < end {
++            s.state[idx].compare_exchange(STATE_NONE, STATE_BUSY, Ordering::SeqCst, Ordering::SeqCst).is_ok()
++        } else {
++            false
++        };
++        if took {
++            took_start.get_or_insert(idx);
++        } else if let Some(first) = took_start.take() {
++            let ra = s.lo + first * s.page;
++            let rn = (idx - first) * s.page;
++            // SAFETY: `ra..ra+rn` lies within the pool and was just read cleanly.
++            let ok = unsafe { libc::mprotect(ra as *mut libc::c_void, rn, libc::PROT_READ) } == 0;
++            if ok {
++                for k in first..idx {
++                    s.state[k].store(STATE_PROT, Ordering::Release);
++                }
++            } else {
++                MP_FAILS.fetch_add(1, Ordering::Relaxed);
++                for k in first..idx {
++                    s.state[k].store(STATE_NONE, Ordering::Release);
++                    s.set_dirty(k);
++                }
++            }
++        }
++    }
++}
++
++fn unprotect_all(s: &Slot) {
++    let mut first: Option<usize> = None;
++    for idx in 0..=s.npages {
++        let took = if idx < s.npages {
++            s.state[idx].compare_exchange(STATE_PROT, STATE_BUSY, Ordering::SeqCst, Ordering::SeqCst).is_ok()
++        } else {
++            false
++        };
++        if took {
++            first.get_or_insert(idx);
++        } else if let Some(a) = first.take() {
++            let ra = s.lo + a * s.page;
++            let rn = (idx - a) * s.page;
++            // SAFETY: restoring previously protected pages to writable.
++            let _ = unsafe { libc::mprotect(ra as *mut libc::c_void, rn, libc::PROT_READ | libc::PROT_WRITE) };
++            for k in a..idx {
++                s.state[k].store(STATE_NONE, Ordering::Release);
++            }
++        }
++    }
 +}
 +
 +/// `[lo, hi)` is page aligned and `to` is the mapped memory of the same size.
 +pub fn add(buf_handle: u64, lo: u64, hi: u64, to: *mut u8) {
-+    let mut m = Map { buf: buf_handle, lo, hi, to: to as usize, seen: vec![0; ((hi - lo) as usize) / PAGE] };
-+    let mut buf = vec![0u8; CHUNK];
-+    copy(&mut m, &mut buf);
-+    let mut g = MAPS.lock().unwrap_or_else(PoisonError::into_inner);
-+    g.push(m);
-+    vlog!("shadow: pool {lo:#x}+{:#x} added, {} maps", hi - lo, g.len());
++    hooks::start();
++    let ps = page_size();
++    let len = (hi - lo) as usize;
++    let npages = (len + ps - 1) / ps;
++    let nwords = (npages + 63) / 64;
++    let state: Box<[AtomicU8]> = (0..npages).map(|_| AtomicU8::new(STATE_NONE)).collect();
++    let dirty: Box<[AtomicU64]> = (0..nwords).map(|_| AtomicU64::new(0)).collect();
++    let slot = Box::leak(Box::new(Slot {
++        lo: lo as usize,
++        hi: hi as usize,
++        to: to as usize,
++        page: ps,
++        npages,
++        live: AtomicBool::new(false),
++        state,
++        dirty,
++    }));
++
++    // Initial copy + write-protect only readable pages.
++    let chunk = CHUNK_PAGES * ps;
++    let mut buf = vec![0u8; chunk];
++    let mut off = 0usize;
++    let mut run_start: Option<usize> = None;
++    while off < len {
++        let n = chunk.min(len - off);
++        let whole = read(lo + off as u64, &mut buf[..n]);
++        let mut k = 0usize;
++        while k < n {
++            let pn = ps.min(n - k);
++            let idx = (off + k) / ps;
++            let ok = whole || read(lo + (off + k) as u64, &mut buf[k..k + pn]);
++            if ok {
++                // SAFETY: `to` holds `len` bytes and `off + k + pn <= len`.
++                unsafe { std::ptr::copy_nonoverlapping(buf[k..k + pn].as_ptr(), (to as usize + off + k) as *mut u8, pn) };
++                run_start.get_or_insert(idx);
++            } else if let Some(rs) = run_start.take() {
++                protect_run(slot, rs, idx);
++            }
++            k += ps;
++        }
++        off += n;
++    }
++    if let Some(rs) = run_start.take() {
++        protect_run(slot, rs, npages);
++    }
++
++    let mut g = ENTRIES.lock().unwrap_or_else(PoisonError::into_inner);
++    let idx = SLOT_COUNT.load(Ordering::Acquire);
++    if idx < MAX_MAPS {
++        slot.live.store(true, Ordering::Release);
++        SLOTS[idx].store(slot, Ordering::Release);
++        SLOT_COUNT.store(idx + 1, Ordering::Release);
++    } else {
++        vred!("shadow: slot table full ({MAX_MAPS}), {lo:#x}+{len:#x} untracked");
++        unprotect_all(slot);
++    }
++    g.push(Entry { buf: buf_handle, lo, hi, slot });
++    vlog!("shadow: pool {lo:#x}+{len:#x} added (mprotect dirty tracking), {} maps", g.len());
 +}
 +
 +pub fn remove(lo: u64) {
-+    MAPS.lock().unwrap_or_else(PoisonError::into_inner).retain(|m| m.lo != lo);
++    let mut g = ENTRIES.lock().unwrap_or_else(PoisonError::into_inner);
++    g.retain(|e| {
++        if e.lo == lo {
++            // SAFETY: `e.slot` was leaked in `add`.
++            let s = unsafe { &*e.slot };
++            unprotect_all(s);
++            s.live.store(false, Ordering::Release);
++            false
++        } else {
++            true
++        }
++    });
 +}
 +
 +/// The guest's bytes behind `[off, off + to.len())` of a pool's buffer.
 +pub fn read_buffer(buf: u64, off: u64, to: &mut [u8]) -> bool {
 +    let lo = {
-+        let g = MAPS.lock().unwrap_or_else(PoisonError::into_inner);
-+        match g.iter().find(|m| m.buf == buf) {
-+            Some(m) if off + to.len() as u64 <= m.hi - m.lo => m.lo,
++        let g = ENTRIES.lock().unwrap_or_else(PoisonError::into_inner);
++        match g.iter().find(|e| e.buf == buf) {
++            Some(e) if off + to.len() as u64 <= e.hi - e.lo => e.lo,
 +            _ => return false,
 +        }
 +    };
 +    read(lo + off, to)
 +}
 +
-+struct Job {
-+    epoch: u64,
-+    maps_ptr: usize,
-+    maps_len: usize,
-+}
-+
-+struct Pool {
-+    state: Mutex<Job>,
-+    next: AtomicUsize,
-+    total: AtomicU64,
-+    remaining: AtomicUsize,
-+    workers: usize,
-+    wake_workers: Condvar,
-+    wake_caller: Condvar,
-+}
-+
-+const WORKERS: usize = 3;
-+
-+fn pool() -> &'static Pool {
-+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
-+    *POOL.get_or_init(|| {
-+        let p: &'static Pool = Box::leak(Box::new(Pool {
-+            state: Mutex::new(Job { epoch: 0, maps_ptr: 0, maps_len: 0 }),
-+            next: AtomicUsize::new(0),
-+            total: AtomicU64::new(0),
-+            remaining: AtomicUsize::new(0),
-+            workers: WORKERS,
-+            wake_workers: Condvar::new(),
-+            wake_caller: Condvar::new(),
-+        }));
-+        let mut spawned = 0usize;
-+        for _ in 0..WORKERS {
-+            let ok = std::thread::Builder::new().name("shadow-sync".into()).spawn(move || {
-+                let mut seen_epoch = 0u64;
-+                let mut buf = vec![0u8; CHUNK];
-+                loop {
-+                    let (ptr, len) = {
-+                        let mut g = p.state.lock().unwrap_or_else(PoisonError::into_inner);
-+                        while g.epoch == seen_epoch {
-+                            g = p.wake_workers.wait(g).unwrap_or_else(PoisonError::into_inner);
-+                        }
-+                        seen_epoch = g.epoch;
-+                        (g.maps_ptr, g.maps_len)
-+                    };
-+                    work_on(p, ptr, len, &mut buf);
-+                    finish_one(p);
-+                }
-+            });
-+            if ok.is_ok() {
-+                spawned += 1;
-+            }
-+        }
-+        if spawned < WORKERS {
-+            // SAFETY: only this `get_or_init` closure has access before returning.
-+            let p_mut = p as *const Pool as *mut Pool;
-+            unsafe { (*p_mut).workers = spawned };
-+        }
-+        p
-+    })
-+}
-+
-+fn work_on(p: &Pool, maps_ptr: usize, maps_len: usize, buf: &mut [u8]) {
-+    loop {
-+        let idx = p.next.fetch_add(1, Ordering::Relaxed);
-+        if idx >= maps_len {
-+            break;
-+        }
-+        // SAFETY: each worker takes a unique `idx < maps_len` while `MAPS` is locked.
-+        let m = unsafe { &mut *(maps_ptr as *mut Map).add(idx) };
-+        let copied = copy(m, buf);
-+        p.total.fetch_add(copied, Ordering::Relaxed);
-+    }
-+}
-+
-+fn finish_one(p: &Pool) {
-+    if p.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-+        let _g = p.state.lock().unwrap_or_else(PoisonError::into_inner);
-+        p.wake_caller.notify_one();
-+    }
-+}
-+
-+/// Before a submit.
++/// Before a submit: re-protect and copy only pages dirtied since the last sync.
 +pub fn sync() {
 +    if SKIP_SYNC.with(std::cell::Cell::get) {
 +        return;
 +    }
 +    static N: AtomicU64 = AtomicU64::new(0);
-+    let mut g = MAPS.lock().unwrap_or_else(PoisonError::into_inner);
++    let g = ENTRIES.lock().unwrap_or_else(PoisonError::into_inner);
 +    if g.is_empty() {
 +        return;
 +    }
 +    let t0 = std::time::Instant::now();
-+    let all: u64 = g.iter().map(|m| m.hi - m.lo).sum();
-+    let maps_len = g.len();
-+    let maps_ptr = g.as_mut_ptr() as usize;
-+    let p = pool();
-+    let done = {
-+        let mut job = p.state.lock().unwrap_or_else(PoisonError::into_inner);
-+        p.next.store(0, Ordering::Relaxed);
-+        p.total.store(0, Ordering::Relaxed);
-+        p.remaining.store(p.workers + 1, Ordering::Release);
-+        job.maps_ptr = maps_ptr;
-+        job.maps_len = maps_len;
-+        job.epoch = job.epoch.wrapping_add(1);
-+        p.wake_workers.notify_all();
-+        drop(job);
-+        let mut buf = vec![0u8; CHUNK];
-+        work_on(p, maps_ptr, maps_len, &mut buf);
-+        finish_one(p);
-+        let mut job = p.state.lock().unwrap_or_else(PoisonError::into_inner);
-+        while p.remaining.load(Ordering::Acquire) != 0 {
-+            job = p.wake_caller.wait(job).unwrap_or_else(PoisonError::into_inner);
++    let ps = page_size();
++    let mut buf = vec![0u8; ps];
++    let mut all = 0u64;
++    let mut done = 0u64;
++    for e in g.iter() {
++        all += e.hi - e.lo;
++        // SAFETY: `e.slot` was leaked in `add`.
++        let s = unsafe { &*e.slot };
++        if !s.live.load(Ordering::Acquire) {
++            continue;
 +        }
-+        p.total.load(Ordering::Relaxed)
-+    };
++        let max_len = (e.hi - e.lo) as usize;
++        for (wi, word) in s.dirty.iter().enumerate() {
++            let mut bits = word.swap(0, Ordering::AcqRel);
++            if bits == 0 {
++                continue;
++            }
++            while bits != 0 {
++                let b0 = bits.trailing_zeros() as usize;
++                let start = wi * 64 + b0;
++                let shifted = bits >> b0;
++                let run = shifted.trailing_ones() as usize;
++                let end = (start + run).min(s.npages);
++                // Clear the contiguous run of bits.
++                let mask = if run == 64 { !0u64 } else { ((1u64 << run) - 1) << b0 };
++                bits &= !mask;
++                if start >= s.npages {
++                    continue;
++                }
++                // Re-protect first, then copy: any concurrent write after mprotect faults and
++                // sets the dirty bit for the next sync.
++                protect_run(s, start, end);
++                for idx in start..end {
++                    let off = idx * ps;
++                    if off >= max_len {
++                        break;
++                    }
++                    let pn = ps.min(max_len - off);
++                    if read((s.lo + off) as u64, &mut buf[..pn]) {
++                        // SAFETY: `s.to` holds `max_len` bytes and `off + pn <= max_len`.
++                        unsafe { std::ptr::copy_nonoverlapping(buf[..pn].as_ptr(), (s.to + off) as *mut u8, pn) };
++                        done += pn as u64;
++                    }
++                }
++            }
++        }
++    }
 +    let n = N.fetch_add(1, Ordering::Relaxed);
 +    if n < 8 || n % 64 == 0 {
-+        vred!("shadow sync {n}: {} KiB copied of {} MiB, {} ms", done >> 10, all >> 20, t0.elapsed().as_millis());
++        let fails = MP_FAILS.load(Ordering::Relaxed);
++        vred!(
++            "shadow sync {n}: {} KiB copied of {} MiB, {} ms (mprotect fails {fails})",
++            done >> 10,
++            all >> 20,
++            t0.elapsed().as_millis()
++        );
 +    }
 +}
+diff --git a/crates/p3r-host/src/gfx/dirty.rs b/crates/p3r-host/src/gfx/dirty.rs
+index 0000000..1111111 100644
+--- a/crates/p3r-host/src/gfx/dirty.rs
++++ b/crates/p3r-host/src/gfx/dirty.rs
+@@ -383,6 +383,7 @@ impl Tracker {
+             return false;
+         }
+         self.stamp(v, p);
++        crate::gfx::mem::shadow::note_dirty(self.address(v, p), self.page.load(SeqCst));
+         state.store(NONE, SeqCst);
+         true
+     }
+@@ -429,6 +430,7 @@ impl Tracker {
+                     state.store(NONE, SeqCst);
+                 }
+             }
++            crate::gfx::mem::shadow::note_dirty(self.address(v, first), n << self.shift.load(SeqCst));
+             if let Some(c) = count {
+                 c.fetch_add(n as u64, SeqCst);
+             }
+@@ -528,6 +530,9 @@ impl Tracker {
+             // Writable now (by us or another thread) claims the fault; still PROT tries the page alone.
+             ours |= self.release_one(&v, f, Some(&self.faults));
+         }
++        if crate::gfx::mem::shadow::on() {
++            ours |= crate::gfx::mem::shadow::on_fault(a, is_write);
++        }
+         // SAFETY: as above.
+         unsafe { *e = saved };
+         ours
 diff --git a/crates/p3r-host/src/gfx/present/live.rs b/crates/p3r-host/src/gfx/present/live.rs
 index 0000000..1111111 100644
 --- a/crates/p3r-host/src/gfx/present/live.rs
@@ -402,19 +676,21 @@ index 0000000..1111111 100644
          fn queue_present(&mut self, pi: &VkPresentInfoKHR) -> VkResult {
              unsafe { vka::vkQueuePresentKHR(v().q, pi) }
 diff --git a/crates/p3r-host/src/gfx/pso/parts.rs b/crates/p3r-host/src/gfx/pso/parts.rs
-index 5f96c94..7b4e7d1 100644
+index 5f96c94..7b4e7d2 100644
 --- a/crates/p3r-host/src/gfx/pso/parts.rs
 +++ b/crates/p3r-host/src/gfx/pso/parts.rs
-@@ -551,4 +551,13 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
+@@ -551,4 +551,15 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
  /// `how`: none is the frame path (counted as the frame's), else where it was made.
  #[cfg(all(target_os = "android", not(test)))]
  pub fn full(state: &mut State, how: Option<&'static str>) -> VkPipeline {
-+    // This Mali shader pair segfaults inside libGLES_mali during pipeline creation.
++    // These Mali shader pairs segfault inside libGLES_mali during pipeline creation.
 +    let pair = (shader_key(state.sh[0]), shader_key(state.sh[1]));
-+    if crate::gfx::mem::shadow::on() && pair == (0x86b4_3647_f4ae_97d8, 0x1436_20e0_9849_6225) {
++    let skip_logo = pair == (0x86b4_3647_f4ae_97d8, 0x1436_20e0_9849_6225);
++    let skip_vs_only = pair == (0x4129_26ba_4ed7_2e81, 0);
++    if crate::gfx::mem::shadow::on() && (skip_logo || skip_vs_only) {
 +        static SAID: AtomicUsize = AtomicUsize::new(0);
-+        if SAID.fetch_add(1, Relaxed) == 0 {
-+            pvred!("Mali: skipping P3 logo pipeline; its compilation crashes libGLES_mali");
++        if SAID.fetch_add(1, Relaxed) < 4 {
++            pvred!("Mali: skipping crashing pipeline {:016x}/{:016x}", pair.0, pair.1);
 +        }
 +        return VkPipeline::NULL;
 +    }
