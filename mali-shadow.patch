@@ -269,7 +269,7 @@ index 0000000..f3e9b72
 +}
 +
 +struct Job {
-+    gen: u64,
++    epoch: u64,
 +    maps_ptr: usize,
 +    maps_len: usize,
 +}
@@ -287,10 +287,10 @@ index 0000000..f3e9b72
 +const WORKERS: usize = 3;
 +
 +fn pool() -> &'static Pool {
-+    static POOL: OnceLock<Pool> = OnceLock::new();
-+    POOL.get_or_init(|| {
++    static POOL: OnceLock<&'static Pool> = OnceLock::new();
++    *POOL.get_or_init(|| {
 +        let p: &'static Pool = Box::leak(Box::new(Pool {
-+            state: Mutex::new(Job { gen: 0, maps_ptr: 0, maps_len: 0 }),
++            state: Mutex::new(Job { epoch: 0, maps_ptr: 0, maps_len: 0 }),
 +            next: AtomicUsize::new(0),
 +            total: AtomicU64::new(0),
 +            remaining: AtomicUsize::new(0),
@@ -301,15 +301,15 @@ index 0000000..f3e9b72
 +        let mut spawned = 0usize;
 +        for _ in 0..WORKERS {
 +            let ok = std::thread::Builder::new().name("shadow-sync".into()).spawn(move || {
-+                let mut seen_gen = 0u64;
++                let mut seen_epoch = 0u64;
 +                let mut buf = vec![0u8; CHUNK];
 +                loop {
 +                    let (ptr, len) = {
 +                        let mut g = p.state.lock().unwrap_or_else(PoisonError::into_inner);
-+                        while g.gen == seen_gen {
++                        while g.epoch == seen_epoch {
 +                            g = p.wake_workers.wait(g).unwrap_or_else(PoisonError::into_inner);
 +                        }
-+                        seen_gen = g.gen;
++                        seen_epoch = g.epoch;
 +                        (g.maps_ptr, g.maps_len)
 +                    };
 +                    work_on(p, ptr, len, &mut buf);
@@ -371,7 +371,7 @@ index 0000000..f3e9b72
 +        p.remaining.store(p.workers + 1, Ordering::Release);
 +        job.maps_ptr = maps_ptr;
 +        job.maps_len = maps_len;
-+        job.gen = job.gen.wrapping_add(1);
++        job.epoch = job.epoch.wrapping_add(1);
 +        p.wake_workers.notify_all();
 +        drop(job);
 +        let mut buf = vec![0u8; CHUNK];
