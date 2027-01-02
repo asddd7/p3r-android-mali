@@ -686,7 +686,7 @@ diff --git a/crates/p3r-host/src/gfx/pso/parts.rs b/crates/p3r-host/src/gfx/pso/
 index 5f96c94..7b4e7d2 100644
 --- a/crates/p3r-host/src/gfx/pso/parts.rs
 +++ b/crates/p3r-host/src/gfx/pso/parts.rs
-@@ -551,4 +551,38 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
+@@ -551,4 +551,40 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
  /// `how`: none is the frame path (counted as the frame's), else where it was made.
  #[cfg(all(target_os = "android", not(test)))]
  pub fn full(state: &mut State, how: Option<&'static str>) -> VkPipeline {
@@ -703,7 +703,9 @@ index 5f96c94..7b4e7d2 100644
 +        // The next observed crash was Mannequin Body with F103_101_Ufocatch04 (ct=6).
 +        || pair == (0xa65f_40f7_1c69_3134, 0x53fd_b9a3_c67e_b5e8)
 +        // Three crashes used this Mannequin Body vertex shader with different pixel shaders (ct=6).
-+        || (pair.0 == 0x87ab_171b_bed7_e7c0 && ct == 6);
++        || (pair.0 == 0x87ab_171b_bed7_e7c0 && ct == 6)
++        // Mali also crashed on this one-target Mannequin Logo / WorldGrid pipeline.
++        || pair == (0x44a6_0258_fce4_d0b2, 0xe85b_3db1_3ed6_6adc);
 +    let skip_vs_only = pair.1 == 0;
 +    let skip_no_color = ct == 0;
 +    // Several unrelated shader pairs with six color outputs segfault in Mali's pipeline compiler.
