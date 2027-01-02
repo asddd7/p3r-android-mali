@@ -516,6 +516,13 @@ fn init_once() -> c_int {
         if unsafe { vka_driver_tag() }.is_null() { "the system's" } else { "custom (DM_VK_DRIVER)" },
     );
     dv().driver_id = pdr.driverID as c_int;
+    if dv().driver_id == VK_DRIVER_ID_ARM_PROPRIETARY as c_int {
+        // Mali's system driver crashes during this game's Vulkan workload. Avoid the partial buffer-
+        // texture update path while testing whether its VkBufferImageCopy regions trigger the fault.
+        // Returning false from tbuf_update uses the existing full-row copy fallback.
+        unsafe { std::env::set_var("DM_VK_TBUF_SWEEP", "0") };
+        vlog!("Mali system driver: buffer-texture sweep disabled; using full-row copies");
+    }
     // DM_VK_TU_FLUSHALL=1 (a game option) has the launcher put TU_DEBUG=flushall in the environment
     // (GameActivity.settingsEnv): say what Turnip got.
     if std::env::var_os("DM_VK_TU_FLUSHALL").is_some() && dv().driver_id == VK_DRIVER_ID_MESA_TURNIP as c_int {
