@@ -612,3 +612,69 @@ index 806427d..23d24ca 100644
      match unsafe { (*addr_of!(vk)).vkCmdCopyImage } {
          Some(f) => unsafe { f(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions) },
          None => missing("vkCmdCopyImage"),
+diff --git a/legacy/android/app/src/main/java/dev/p3r/PlayActivity.java b/legacy/android/app/src/main/java/dev/p3r/PlayActivity.java
+index d9f7cfa..144d4be 100644
+--- a/legacy/android/app/src/main/java/dev/p3r/PlayActivity.java
++++ b/legacy/android/app/src/main/java/dev/p3r/PlayActivity.java
+@@ -44,6 +44,7 @@ public final class PlayActivity extends Activity implements SurfaceHolder.Callba
+ 
+     final Handler main = new Handler(Looper.getMainLooper());
+     Settings settings;
++    private android.widget.Button logButton;
+     Session session;
+     Controllers controllers;
+     RumbleOut rumble;
+@@ -129,6 +130,14 @@ public final class PlayActivity extends Activity implements SurfaceHolder.Callba
+         menuActions = new MenuActions(this);
+         menu = new Menu(this, menuActions);
+         root.addView(menu);
++        logButton = new android.widget.Button(this);
++        logButton.setText("Share log");
++        logButton.setAlpha(0.7f);
++        logButton.setFocusable(false);   // a gamepad's A stays the game's
++        logButton.setOnClickListener(v -> shareLogNow());
++        FrameLayout.LayoutParams at = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
++                FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
++        root.addView(logButton, at);
+         setContentView(root);
+         screen = new ScreenMode(this, settings, main);
+         controllers = new Controllers(this, settings, this::padsChanged);
+@@ -141,6 +150,7 @@ public final class PlayActivity extends Activity implements SurfaceHolder.Callba
+     private void start() {
+         cover = new StartCover(this, main, this::end);
+         cover.add(root);
++        logButton.bringToFront();   // usable while the cover or a black screen is up
+         Intent intent = getIntent();
+         String parameter = intent.getStringExtra(EXTRA_PARAMETER);
+         int previous = intent.getIntExtra(EXTRA_PREVIOUS, -1);
+@@ -426,6 +436,30 @@ public final class PlayActivity extends Activity implements SurfaceHolder.Callba
+         return session != null;
+     }
+ 
++    /** A copy of the running game's log as it is now, handed to the share sheet; the game is not ended. */
++    private void shareLogNow() {
++        if (session == null || session.log == null || !session.log.isFile()) {
++            Toast.makeText(this, "No log yet", Toast.LENGTH_SHORT).show();
++            return;
++        }
++        File copy = new File(session.log.getParentFile(), "snapshot.log");
++        try (java.io.FileInputStream in = new java.io.FileInputStream(session.log);
++             OutputStream out = new FileOutputStream(copy)) {
++            byte[] block = new byte[65536];
++            long left = session.log.length();   // the game keeps writing: stop at the size seen now
++            int n;
++            while (left > 0 && (n = in.read(block, 0, (int) Math.min(block.length, left))) > 0) {
++                out.write(block, 0, n);
++                left -= n;
++            }
++        } catch (IOException e) {
++            Log.w("p3r", "share log", e);
++            Toast.makeText(this, "Could not copy the log", Toast.LENGTH_SHORT).show();
++            return;
++        }
++        startActivity(LogProvider.share(this, copy));
++    }
++
+     void toggleMenu() {
+         if (session == null || coverTakesPad()) return;
+         if (menu.open()) closeMenu();
