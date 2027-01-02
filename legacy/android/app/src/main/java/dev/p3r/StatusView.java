@@ -98,12 +98,30 @@ final class StatusView extends FrameLayout {
     void buttons(Object... pairs) {
         choices.removeAllViews();
         buttons.removeAllViews();
+        boolean shareLog = false;
         for (int i = 0; i + 1 < pairs.length; i += 2) {
-            View b = Look.button(getContext(), (String) pairs[i], (Runnable) pairs[i + 1]);
+            String label = (String) pairs[i];
+            shareLog |= "Share log".equals(label);
+            View b = Look.button(getContext(), label, (Runnable) pairs[i + 1]);
             LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
             p.rightMargin = Look.dp(getContext(), 14);
             buttons.addView(b, p);
         }
+        LayoutParams at = (LayoutParams) buttons.getLayoutParams();
+        if (shareLog) {
+            // Keep the recovery action below the touch controller's top-center menu button.
+            at.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            at.leftMargin = at.rightMargin = 0;
+            at.topMargin = Look.dp(getContext(), 64);
+            at.bottomMargin = 0;
+        } else {
+            at.gravity = Gravity.BOTTOM | Gravity.START;
+            at.leftMargin = Math.round(getResources().getDisplayMetrics().widthPixels * 0.08f);
+            at.rightMargin = 0;
+            at.topMargin = 0;
+            at.bottomMargin = Look.dp(getContext(), 110);
+        }
+        buttons.setLayoutParams(at);
         if (buttons.getChildCount() > 0) buttons.getChildAt(0).requestFocus();
     }
 
