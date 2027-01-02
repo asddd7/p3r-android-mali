@@ -150,10 +150,10 @@ index 922c8c2..2525e2a 100644
  /// The game makes a pool of `[mem, mem + size)`.
 diff --git a/crates/p3r-host/src/gfx/mem/shadow.rs b/crates/p3r-host/src/gfx/mem/shadow.rs
 new file mode 100644
-index 0000000..1c7d9b3
+index 0000000..921b122
 --- /dev/null
 +++ b/crates/p3r-host/src/gfx/mem/shadow.rs
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,132 @@
 +//! Experimental: GPUs with neither placed maps nor a mappable exported fd (Mali).
 +//! A pool's buffer is its own mapped memory; the guest's pages are copied into it before every
 +//! queue submit, page by page, only where they changed. Nothing is copied back from the GPU.
@@ -262,17 +262,51 @@ index 0000000..1c7d9b3
 +        return;
 +    }
 +    let t0 = std::time::Instant::now();
-+    let mut buf = vec![0u8; CHUNK];
-+    let (mut done, mut all) = (0u64, 0u64);
-+    for m in g.iter_mut() {
-+        all += m.hi - m.lo;
-+        done += copy(m, &mut buf);
-+    }
++    let all: u64 = g.iter().map(|m| m.hi - m.lo).sum();
++    // Hashing hundreds of MiB is most of a frame on one core: the pools are shared out.
++    let next = Mutex::new(g.iter_mut());
++    let total = AtomicU64::new(0);
++    let work = || {
++        let mut buf = vec![0u8; CHUNK];
++        loop {
++            let m = next.lock().unwrap_or_else(PoisonError::into_inner).next();
++            let Some(m) = m else { break };
++            total.fetch_add(copy(m, &mut buf), Relaxed);
++        }
++    };
++    std::thread::scope(|s| {
++        for _ in 0..3 {
++            s.spawn(&work);
++        }
++        work();
++    });
++    let done = total.load(Relaxed);
 +    let n = N.fetch_add(1, Relaxed);
 +    if n < 8 || n % 64 == 0 {
 +        vred!("shadow sync {n}: {} KiB copied of {} MiB, {} ms", done >> 10, all >> 20, t0.elapsed().as_millis());
 +    }
 +}
+diff --git a/crates/p3r-host/src/gfx/pso/parts.rs b/crates/p3r-host/src/gfx/pso/parts.rs
+index 5f96c94..f95c2ff 100644
+--- a/crates/p3r-host/src/gfx/pso/parts.rs
++++ b/crates/p3r-host/src/gfx/pso/parts.rs
+@@ -551,6 +551,16 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
+ /// `how`: none is the frame path (counted as the frame's), else where it was made.
+ #[cfg(all(target_os = "android", not(test)))]
+ pub fn full(state: &mut State, how: Option<&'static str>) -> VkPipeline {
++    // (vertex, fragment) pairs whose compile crashed the Mali driver: not made, their draws are skipped.
++    const MALI_CRASH: [(u64, u64); 1] = [(0x86b4_3647_f4ae_97d8, 0x1436_20e0_9849_6225)];
++    let pair = (shader_key(state.sh[0]), shader_key(state.sh[1]));
++    if crate::gfx::mem::shadow::on() && MALI_CRASH.contains(&pair) {
++        static SAID: AtomicUsize = AtomicUsize::new(0);
++        if SAID.fetch_add(1, Relaxed) == 0 {
++            pvred!("Mali: pipeline {:016x} {:016x} not made (its compile crashed the driver)", pair.0, pair.1);
++        }
++        return VkPipeline::NULL;
++    }
+     let mut fb_all = VkPipelineCreationFeedback::default();
+     let mut fb_st = [VkPipelineCreationFeedback::default(); 5];
+     let mut fbi = VkPipelineCreationFeedbackCreateInfo {
 diff --git a/crates/p3r-host/src/gfx/tex/bcdecode.rs b/crates/p3r-host/src/gfx/tex/bcdecode.rs
 new file mode 100644
 index 0000000..ca40f2e
