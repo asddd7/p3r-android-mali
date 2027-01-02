@@ -286,6 +286,42 @@ index 0000000..921b122
 +        vred!("shadow sync {n}: {} KiB copied of {} MiB, {} ms", done >> 10, all >> 20, t0.elapsed().as_millis());
 +    }
 +}
+diff --git a/crates/p3r-host/src/gfx/pso/parts.rs b/crates/p3r-host/src/gfx/pso/parts.rs
+index 5f96c94..7b4e7d1 100644
+--- a/crates/p3r-host/src/gfx/pso/parts.rs
++++ b/crates/p3r-host/src/gfx/pso/parts.rs
+@@ -551,4 +551,11 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
+ /// `how`: none is the frame path (counted as the frame's), else where it was made.
+ #[cfg(all(target_os = "android", not(test)))]
+ pub fn full(state: &mut State, how: Option<&'static str>) -> VkPipeline {
++    let pair = (shader_key(state.sh[0]), shader_key(state.sh[1]));
++    let no_opt = crate::gfx::mem::shadow::on() && pair == (0x86b4_3647_f4ae_97d8, 0x1436_20e0_9849_6225);
++    let old_flags = state.ci.flags;
++    if no_opt {
++        state.ci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
++        pvlog!("Mali: retrying the P3 logo pipeline without optimization");
++    }
+     let mut fb_all = VkPipelineCreationFeedback::default();
+@@ -566,7 +573,8 @@ pub fn full(state: &mut State, how: Option<&'static str>) -> VkPipeline {
+     let frame = how.is_none();
+     let bs = builds::begin(c"whole graphics pipeline", shader_key(state.sh[0]), shader_key(state.sh[1]));
+     // SAFETY: the device is up and the create info outlives the call.
+-    let r = unsafe { vka::vkCreateGraphicsPipelines(vka::v().dev, live::handle(), 1, &state.ci, std::ptr::null(), &mut p) };
++    let r = unsafe { vka::vkCreateGraphicsPipelines(vka::v().dev, live::handle(), 1, &state.ci, std::ptr::null(), &mut p) };
++    state.ci.flags = old_flags;
+     drop(bs);
+     state.ci.pNext = fbi.pNext;
+     let dns = now_ns().wrapping_sub(t0);
+diff --git a/crates/p3r-host/src/gfx/vk.rs b/crates/p3r-host/src/gfx/vk.rs
+index 8fca98a..89612e0 100644
+--- a/crates/p3r-host/src/gfx/vk.rs
++++ b/crates/p3r-host/src/gfx/vk.rs
+@@ -4245,4 +4245,5 @@ pub const VK_PIPELINE_BIND_POINT_GRAPHICS: VkPipelineBindPoint = 0;
+ pub const VK_PIPELINE_CACHE_HEADER_VERSION_ONE: VkPipelineCacheHeaderVersion = 1;
++pub const VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT: VkPipelineCreateFlagBits = 1;
+ pub const VK_PIPELINE_CREATE_DISPATCH_BASE_BIT: VkPipelineCreateFlagBits = 16;
+ pub const VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT: VkPipelineCreateFlagBits = 256;
+ pub const VK_PIPELINE_CREATE_LIBRARY_BIT_KHR: VkPipelineCreateFlagBits = 2048;
 diff --git a/crates/p3r-host/src/gfx/tex/bcdecode.rs b/crates/p3r-host/src/gfx/tex/bcdecode.rs
 new file mode 100644
 index 0000000..ca40f2e
