@@ -686,47 +686,36 @@ diff --git a/crates/p3r-host/src/gfx/pso/parts.rs b/crates/p3r-host/src/gfx/pso/
 index 5f96c94..7b4e7d2 100644
 --- a/crates/p3r-host/src/gfx/pso/parts.rs
 +++ b/crates/p3r-host/src/gfx/pso/parts.rs
-@@ -551,4 +551,40 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
+@@ -367,3 +367,8 @@ fn parts_create(pc: VkPipelineCache, ci: &VkGraphicsPipelineCreateInfo, p: *mut VkPipeline) -> VkResult {
+     let v = unsafe { vka::v() };
++    let mut safe = *ci;
++    if v.driver_id == VK_DRIVER_ID_ARM_PROPRIETARY {
++        safe.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
++    }
++    let ci = &safe;
+     let pcl = VkPipelineCache(PCL.load(Acquire));
+     if pc.is_null() || pc != pcl || !PCL_IG.load(Acquire) {
+@@ -551,4 +556,11 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
  /// `how`: none is the frame path (counted as the frame's), else where it was made.
  #[cfg(all(target_os = "android", not(test)))]
  pub fn full(state: &mut State, how: Option<&'static str>) -> VkPipeline {
-+    // Mali's shader compiler segfaults inside libGLES_mali on ct=0 (no color attachment) pipelines
-+    // as well as vertex-only pipelines and specific known shader pairs.
-+    let pair = (shader_key(state.sh[0]), shader_key(state.sh[1]));
-+    let gs = shader_key(state.sh[2]);
-+    let ct = state.ri.colorAttachmentCount;
-+    let on_mali = crate::gfx::mem::shadow::on();
-+    let skip_known = pair == (0x86b4_3647_f4ae_97d8, 0x1436_20e0_9849_6225)
-+        || pair == (0x8e8a_7dda_f355_f74f, 0xadaa_2066_e865_0e2b)
-+        // The MoonAge master vertex shader crashed with multiple pixel shaders (ct=6).
-+        || (pair.0 == 0x07cd_d66e_2e1c_ba3c && ct == 6)
-+        // The next observed crash was Mannequin Body with F103_101_Ufocatch04 (ct=6).
-+        || pair == (0xa65f_40f7_1c69_3134, 0x53fd_b9a3_c67e_b5e8)
-+        // Three crashes used this Mannequin Body vertex shader with different pixel shaders (ct=6).
-+        || (pair.0 == 0x87ab_171b_bed7_e7c0 && ct == 6)
-+        // Mali also crashed on this one-target Mannequin Logo / WorldGrid pipeline.
-+        || pair == (0x44a6_0258_fce4_d0b2, 0xe85b_3db1_3ed6_6adc);
-+    let skip_vs_only = pair.1 == 0;
-+    let skip_no_color = ct == 0;
-+    // Several unrelated shader pairs with six color outputs segfault in Mali's pipeline compiler.
-+    let skip_six_targets = ct == 6;
-+    if on_mali && (skip_known || skip_vs_only || skip_no_color || skip_six_targets) {
++    if unsafe { vka::v() }.driver_id == VK_DRIVER_ID_ARM_PROPRIETARY {
++        state.ci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
 +        static SAID: AtomicUsize = AtomicUsize::new(0);
-+        if SAID.fetch_add(1, Relaxed) < 16 {
-+            pvred!(
-+                "Mali: skipping crashing pipeline {:016x}/{:016x} gs={gs:016x} ct={ct}",
-+                pair.0, pair.1
-+            );
++        if SAID.fetch_add(1, Relaxed) == 0 {
++            pvlog!("Mali: graphics pipelines use the driver's no-optimization path");
 +        }
-+        return VkPipeline::NULL;
-+    }
-+    if on_mali {
-+        pvlog!(
-+            "Mali pre-compile: vs={:016x} fs={:016x} gs={gs:016x} ns={} ct={ct} topo={} flags=0x{:x}",
-+            pair.0, pair.1, state.ns, state.ia.topology, state.ci.flags
-+        );
 +    }
      let mut fb_all = VkPipelineCreationFeedback::default();
+diff --git a/crates/p3r-host/src/gfx/vk.rs b/crates/p3r-host/src/gfx/vk.rs
+index 0000000..0000000 100644
+--- a/crates/p3r-host/src/gfx/vk.rs
++++ b/crates/p3r-host/src/gfx/vk.rs
+@@ -4248,3 +4248,4 @@
+ pub const VK_PIPELINE_CREATE_DISPATCH_BASE_BIT: VkPipelineCreateFlagBits = 16;
++pub const VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT: VkPipelineCreateFlagBits = 1;
+ pub const VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT: VkPipelineCreateFlagBits = 256;
+ pub const VK_PIPELINE_CREATE_LIBRARY_BIT_KHR: VkPipelineCreateFlagBits = 2048;
 diff --git a/crates/p3r-host/src/gfx/ctl/live.rs b/crates/p3r-host/src/gfx/ctl/live.rs
 index 39a74d1..3aaea58 100644
 --- a/crates/p3r-host/src/gfx/ctl/live.rs
