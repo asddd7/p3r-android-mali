@@ -693,10 +693,10 @@ index 5f96c94..7b4e7d2 100644
 +    // These Mali shader pairs segfault inside libGLES_mali during pipeline creation.
 +    let pair = (shader_key(state.sh[0]), shader_key(state.sh[1]));
 +    let skip_logo = pair == (0x86b4_3647_f4ae_97d8, 0x1436_20e0_9849_6225);
-+    let skip_vs_only = pair == (0x4129_26ba_4ed7_2e81, 0);
++    let skip_vs_only = pair.1 == 0;
 +    if crate::gfx::mem::shadow::on() && (skip_logo || skip_vs_only) {
 +        static SAID: AtomicUsize = AtomicUsize::new(0);
-+        if SAID.fetch_add(1, Relaxed) < 4 {
++        if SAID.fetch_add(1, Relaxed) < 8 {
 +            pvred!("Mali: skipping crashing pipeline {:016x}/{:016x}", pair.0, pair.1);
 +        }
 +        return VkPipeline::NULL;
@@ -707,7 +707,7 @@ index 39a74d1..3aaea58 100644
 --- a/crates/p3r-host/src/gfx/ctl/live.rs
 +++ b/crates/p3r-host/src/gfx/ctl/live.rs
 @@ -491,1 +491,5 @@ pub unsafe extern "C" fn vka_ctl_frame(f: u64) {
-+    if matches!(f, 100 | 400 | 1200 | 2000) && crate::gfx::mem::shadow::on() {
++    if matches!(f, 100 | 400 | 1200 | 2000 | 2800) && crate::gfx::mem::shadow::on() {
 +        unsafe { dm_gfx_shot_at(1, std::ptr::null()) };
 +        vlog!("Mali diagnostic screenshot queued at frame {f}");
 +    }
