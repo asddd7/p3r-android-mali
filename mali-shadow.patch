@@ -290,38 +290,41 @@ diff --git a/crates/p3r-host/src/gfx/pso/parts.rs b/crates/p3r-host/src/gfx/pso/
 index 5f96c94..7b4e7d1 100644
 --- a/crates/p3r-host/src/gfx/pso/parts.rs
 +++ b/crates/p3r-host/src/gfx/pso/parts.rs
-@@ -551,4 +551,11 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
+@@ -551,4 +551,13 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
  /// `how`: none is the frame path (counted as the frame's), else where it was made.
  #[cfg(all(target_os = "android", not(test)))]
  pub fn full(state: &mut State, how: Option<&'static str>) -> VkPipeline {
++    // This Mali shader pair segfaults inside libGLES_mali during pipeline creation.
 +    let pair = (shader_key(state.sh[0]), shader_key(state.sh[1]));
-+    let no_opt = crate::gfx::mem::shadow::on() && pair == (0x86b4_3647_f4ae_97d8, 0x1436_20e0_9849_6225);
-+    let old_flags = state.ci.flags;
-+    if no_opt {
-+        state.ci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
-+        pvlog!("Mali: retrying the P3 logo pipeline without optimization");
++    if crate::gfx::mem::shadow::on() && pair == (0x86b4_3647_f4ae_97d8, 0x1436_20e0_9849_6225) {
++        static SAID: AtomicUsize = AtomicUsize::new(0);
++        if SAID.fetch_add(1, Relaxed) == 0 {
++            pvred!("Mali: skipping P3 logo pipeline; its compilation crashes libGLES_mali");
++        }
++        return VkPipeline::NULL;
 +    }
      let mut fb_all = VkPipelineCreationFeedback::default();
-@@ -566,7 +573,8 @@ pub fn full(state: &mut State, how: Option<&'static str>) -> VkPipeline {
-     let frame = how.is_none();
-     let bs = builds::begin(c"whole graphics pipeline", shader_key(state.sh[0]), shader_key(state.sh[1]));
-     // SAFETY: the device is up and the create info outlives the call.
--    let r = unsafe { vka::vkCreateGraphicsPipelines(vka::v().dev, live::handle(), 1, &state.ci, std::ptr::null(), &mut p) };
-+    let r = unsafe { vka::vkCreateGraphicsPipelines(vka::v().dev, live::handle(), 1, &state.ci, std::ptr::null(), &mut p) };
-+    state.ci.flags = old_flags;
-     drop(bs);
-     state.ci.pNext = fbi.pNext;
-     let dns = now_ns().wrapping_sub(t0);
-diff --git a/crates/p3r-host/src/gfx/vk.rs b/crates/p3r-host/src/gfx/vk.rs
-index 8fca98a..89612e0 100644
---- a/crates/p3r-host/src/gfx/vk.rs
-+++ b/crates/p3r-host/src/gfx/vk.rs
-@@ -4245,4 +4245,5 @@ pub const VK_PIPELINE_BIND_POINT_GRAPHICS: VkPipelineBindPoint = 0;
- pub const VK_PIPELINE_CACHE_HEADER_VERSION_ONE: VkPipelineCacheHeaderVersion = 1;
-+pub const VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT: VkPipelineCreateFlagBits = 1;
- pub const VK_PIPELINE_CREATE_DISPATCH_BASE_BIT: VkPipelineCreateFlagBits = 16;
- pub const VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT: VkPipelineCreateFlagBits = 256;
- pub const VK_PIPELINE_CREATE_LIBRARY_BIT_KHR: VkPipelineCreateFlagBits = 2048;
+diff --git a/crates/p3r-host/src/gfx/ctl/live.rs b/crates/p3r-host/src/gfx/ctl/live.rs
+index 39a74d1..3aaea58 100644
+--- a/crates/p3r-host/src/gfx/ctl/live.rs
++++ b/crates/p3r-host/src/gfx/ctl/live.rs
+@@ -491,1 +491,5 @@ pub unsafe extern "C" fn vka_ctl_frame(f: u64) {
++    if f == 100 && crate::gfx::mem::shadow::on() {
++        unsafe { dm_gfx_shot_at(1, std::ptr::null()) };
++        vlog!("Mali diagnostic screenshot queued at frame 100");
++    }
+     // SAFETY: the record thread owns the array.
+diff --git a/crates/p3r-host/src/gfx/ctl/shot.rs b/crates/p3r-host/src/gfx/ctl/shot.rs
+index 3ab0742..30ec1fc 100644
+--- a/crates/p3r-host/src/gfx/ctl/shot.rs
++++ b/crates/p3r-host/src/gfx/ctl/shot.rs
+@@ -267,1 +267,6 @@ fn shot_main(rgb: Vec<u8>, w: usize, h: usize, path: CString, frame: u64) {
++    if crate::gfx::mem::shadow::on() {
++        let lit = rgb.chunks_exact(3).filter(|p| p.iter().any(|&c| c > 8)).count();
++        let peak = rgb.iter().copied().max().unwrap_or(0);
++        vlog!("Mali pixel probe frame {frame}: {lit}/{} pixels above level 8, peak {peak}", w * h);
++    }
+     let flt = png::rows(&rgb, w, h);
 diff --git a/crates/p3r-host/src/gfx/tex/bcdecode.rs b/crates/p3r-host/src/gfx/tex/bcdecode.rs
 new file mode 100644
 index 0000000..ca40f2e
