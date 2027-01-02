@@ -686,7 +686,7 @@ diff --git a/crates/p3r-host/src/gfx/pso/parts.rs b/crates/p3r-host/src/gfx/pso/
 index 5f96c94..7b4e7d2 100644
 --- a/crates/p3r-host/src/gfx/pso/parts.rs
 +++ b/crates/p3r-host/src/gfx/pso/parts.rs
-@@ -551,4 +551,36 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
+@@ -551,4 +551,38 @@ fn stage_name(b: VkShaderStageFlagBits) -> &'static str {
  /// `how`: none is the frame path (counted as the frame's), else where it was made.
  #[cfg(all(target_os = "android", not(test)))]
  pub fn full(state: &mut State, how: Option<&'static str>) -> VkPipeline {
@@ -706,7 +706,9 @@ index 5f96c94..7b4e7d2 100644
 +        || (pair.0 == 0x87ab_171b_bed7_e7c0 && ct == 6);
 +    let skip_vs_only = pair.1 == 0;
 +    let skip_no_color = ct == 0;
-+    if on_mali && (skip_known || skip_vs_only || skip_no_color) {
++    // Several unrelated shader pairs with six color outputs segfault in Mali's pipeline compiler.
++    let skip_six_targets = ct == 6;
++    if on_mali && (skip_known || skip_vs_only || skip_no_color || skip_six_targets) {
 +        static SAID: AtomicUsize = AtomicUsize::new(0);
 +        if SAID.fetch_add(1, Relaxed) < 16 {
 +            pvred!(
